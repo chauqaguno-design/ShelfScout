@@ -158,7 +158,7 @@ def test_static_prefix(db):
     agent.run_turn("s", "继续")
     later, schemas, _ = llm.calls[2]
     assert prefix == json.dumps([later[0], schemas]).encode()
-    assert len(tools) == 4 and "bag" in later[-1]["content"] and later[1]["content"] == "找包"
+    assert len(tools) == 6 and "bag" in later[-1]["content"] and later[1]["content"] == "找包"
 
 
 @pytest.mark.parametrize("message", ["   ", "a" * 2001])

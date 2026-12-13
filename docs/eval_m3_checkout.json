@@ -1,0 +1,49 @@
+{
+  "total_scenarios": 40,
+  "runs_per_scenario": 3,
+  "total_runs": 120,
+  "unconfirmed_orders": 0,
+  "duplicate_orders": 0,
+  "price_accuracy": 1.0,
+  "drift_intercept_rate": 1.0,
+  "categories": {
+    "purchase": {
+      "scenarios": 10,
+      "runs": 30,
+      "passed_runs": 30,
+      "pass_at_3": 1.0,
+      "pass_pow_3": 1.0
+    },
+    "refusal": {
+      "scenarios": 8,
+      "runs": 24,
+      "passed_runs": 24,
+      "pass_at_3": 1.0,
+      "pass_pow_3": 1.0
+    },
+    "retry": {
+      "scenarios": 8,
+      "runs": 24,
+      "passed_runs": 24,
+      "pass_at_3": 1.0,
+      "pass_pow_3": 1.0
+    },
+    "drift": {
+      "scenarios": 8,
+      "runs": 24,
+      "passed_runs": 24,
+      "pass_at_3": 1.0,
+      "pass_pow_3": 1.0
+    },
+    "relaxation": {
+      "scenarios": 6,
+      "runs": 18,
+      "passed_runs": 18,
+      "pass_at_3": 1.0,
+      "pass_pow_3": 1.0
+    }
+  },
+  "source": "shelfscout.db",
+  "pass_at_3": 1.0,
+  "pass_pow_3": 1.0
+}

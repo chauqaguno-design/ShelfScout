@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 
 class ProductRecord(BaseModel):
@@ -120,12 +120,74 @@ class TraceStep(BaseModel):
     usage: LLMUsage | None = None
 
 
+class SkuInfo(BaseModel):
+    sku_id: str
+    parent_asin: str
+    color: str
+    size: str
+    price_cents: int
+    stock: int
+    version: int
+
+
+class CouponInfo(BaseModel):
+    coupon_code: str
+    title: str
+    min_spend_cents: int
+    discount_cents: int
+    active: bool
+    remaining_uses: int
+
+
+class QuoteSnapshot(BaseModel):
+    quote_id: str
+    session_id: str
+    sku_id: str
+    quantity: int
+    unit_price_cents: int
+    sku_version: int
+    coupon_code: str | None
+    discount_cents: int
+    final_price_cents: int
+    status: Literal["PENDING", "EXPIRED", "DRIFTED", "CONFIRMED"]
+    expires_at: str
+
+    @computed_field
+    @property
+    def subtotal_cents(self) -> int:
+        return self.unit_price_cents * self.quantity
+
+
+class OrderRecord(BaseModel):
+    order_id: str
+    idempotency_key: str
+    session_id: str
+    quote_id: str
+    sku_id: str
+    quantity: int
+    coupon_code: str | None
+    subtotal_cents: int
+    discount_cents: int
+    final_price_cents: int
+    status: str
+    created_at: str
+
+
+class ConfirmOrderResult(BaseModel):
+    ok: bool
+    order: OrderRecord | None = None
+    idempotent_replay: bool = False
+    error_code: str | None = None
+    substitutes: list[ProductRecord] = Field(default_factory=list)
+
+
 class AgentTurnResult(BaseModel):
     session_id: str
     reply: str
     ask_attribute: str | None = None
     products: list[ProductRecord] = Field(default_factory=list)
     compare_report: CompareReport | None = None
+    pending_quote: QuoteSnapshot | None = None
     preferences: PreferenceLedger
     trace: list[TraceStep] = Field(default_factory=list)
     usage: LLMUsage

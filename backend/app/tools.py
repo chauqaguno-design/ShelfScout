@@ -4,6 +4,7 @@ from typing import Final
 
 from pydantic import BaseModel, Field
 
+from app.checkout import create_quote_snapshot, ensure_skus_for_product, list_active_coupons
 from app.db import get_product
 from app.retrieval import search_products
 from app.schemas import PreferenceLedger, ProductRecord, SearchFilters
@@ -35,6 +36,12 @@ class _Compare(BaseModel, extra="forbid"):
     focus: str
 
 
+class _Quote(BaseModel, extra="forbid"):
+    sku_id: str
+    quantity: int = Field(default=1, ge=1, strict=True)
+    coupon_code: str | None = None
+
+
 _CONTRACTS = {
     "update_preferences": (
         _Delta,
@@ -43,6 +50,8 @@ _CONTRACTS = {
     "search_catalog": (_Search, "合并当前偏好检索英文目录，零命中时返回单项放宽的实际数量。"),
     "get_product_detail": (_Detail, "按目录 ASIN 查询规格和价格。"),
     "compare_products": (_Compare, "根据用户关注点比较 2 到 4 件不同商品。"),
+    "list_skus_and_coupons": (_Detail, "查看商品规格、库存、价格和可用券，金额单位为美分。"),
+    "create_order_quote": (_Quote, "生成待用户点击确认的限时报价，最多用一张券。"),
 }
 
 
@@ -134,7 +143,14 @@ def _search(conn, ledger: PreferenceLedger, request: _Search, rate: float):
 
 
 def execute_tool(
-    conn, name: str, args: dict, ledger: PreferenceLedger, *, compare, usd_to_cny: float = 7.25
+    conn,
+    name: str,
+    args: dict,
+    ledger: PreferenceLedger,
+    *,
+    compare,
+    session_id: str | None = None,
+    usd_to_cny: float = 7.25,
 ) -> tuple[dict, list[ProductRecord]]:
     if name not in _CONTRACTS:
         return {"error": f"Unknown tool: {name}"}, []
@@ -144,6 +160,20 @@ def execute_tool(
         return ledger.model_dump(exclude_none=True), []
     if isinstance(request, _Search):
         return _search(conn, ledger, request, usd_to_cny)
+    if name == "list_skus_and_coupons":
+        try:
+            skus = ensure_skus_for_product(conn, request.parent_asin)
+        except ValueError as exc:
+            return {"error": str(exc)}, []
+        return {
+            "skus": [s.model_dump() for s in skus],
+            "coupons": [c.model_dump() for c in list_active_coupons(conn)],
+        }, []
+    if isinstance(request, _Quote):
+        if not session_id:
+            return {"error": "Missing session_id"}, []
+        quote = create_quote_snapshot(conn, session_id, **request.model_dump())
+        return quote.model_dump(), []
 
     ids = [request.parent_asin] if isinstance(request, _Detail) else request.parent_asins
     if len(set(ids)) != len(ids):
