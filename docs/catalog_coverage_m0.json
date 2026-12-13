@@ -1,0 +1,12 @@
+{
+  "total_products": 50000,
+  "with_price": 10409,
+  "with_rating": 50000,
+  "with_store": 49686,
+  "with_features": 44781,
+  "with_description": 26113,
+  "with_details": 48330,
+  "price_min_usd": 0.01,
+  "price_max_usd": 4119.0,
+  "price_median_usd": 22.88
+}

@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from app.schemas import CatalogCoverageStats, ProductRecord
+
+
+def _to_flat_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return " ".join(f"{k} {v}" for k, v in value.items())
+    if isinstance(value, list):
+        return " ".join(str(x) for x in value)
+    return str(value)
+
+
+def _parse_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if float(value) > 0 else None
+    text = str(value).strip().replace("$", "").replace(",", "")
+    if not text or text.lower() in {"none", "null", "nan"}:
+        return None
+    try:
+        parsed = float(text)
+        return parsed if parsed > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_int(value: Any) -> int:
+    try:
+        return int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _ensure_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def _ensure_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def connect_db(db_path: str | Path) -> sqlite3.Connection:
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS products (
+            parent_asin TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            price_usd REAL,
+            store TEXT NOT NULL DEFAULT '',
+            categories_json TEXT NOT NULL DEFAULT '[]',
+            features_json TEXT NOT NULL DEFAULT '[]',
+            description_json TEXT NOT NULL DEFAULT '[]',
+            details_json TEXT NOT NULL DEFAULT '{}',
+            average_rating REAL,
+            rating_number INTEGER NOT NULL DEFAULT 0,
+            raw_text TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_products_price ON products(price_usd);
+        CREATE INDEX IF NOT EXISTS idx_products_rating ON products(average_rating);
+        CREATE INDEX IF NOT EXISTS idx_products_store ON products(store);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS products_fts USING fts5(
+            parent_asin UNINDEXED,
+            title,
+            categories,
+            features,
+            details,
+            store,
+            description,
+            tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TABLE IF NOT EXISTS title_translations (
+            parent_asin TEXT PRIMARY KEY REFERENCES products(parent_asin) ON DELETE CASCADE,
+            title_zh TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS skus (
+            sku_id TEXT PRIMARY KEY,
+            parent_asin TEXT NOT NULL REFERENCES products(parent_asin) ON DELETE CASCADE,
+            color TEXT NOT NULL DEFAULT 'Default',
+            size TEXT NOT NULL DEFAULT 'Standard',
+            price_cents INTEGER NOT NULL,
+            stock INTEGER NOT NULL CHECK(stock >= 0),
+            version INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_skus_asin ON skus(parent_asin);
+
+        CREATE TABLE IF NOT EXISTS coupons (
+            coupon_code TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            min_spend_cents INTEGER NOT NULL CHECK(min_spend_cents >= 0),
+            discount_cents INTEGER NOT NULL CHECK(discount_cents > 0),
+            active INTEGER NOT NULL DEFAULT 1,
+            remaining_uses INTEGER NOT NULL DEFAULT 100 CHECK(remaining_uses >= 0)
+        );
+
+        CREATE TABLE IF NOT EXISTS quote_snapshots (
+            quote_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            sku_id TEXT NOT NULL REFERENCES skus(sku_id),
+            quantity INTEGER NOT NULL CHECK(quantity > 0),
+            unit_price_cents INTEGER NOT NULL,
+            sku_version INTEGER NOT NULL,
+            coupon_code TEXT,
+            discount_cents INTEGER NOT NULL DEFAULT 0,
+            final_price_cents INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS orders (
+            order_id TEXT PRIMARY KEY,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            session_id TEXT NOT NULL,
+            quote_id TEXT NOT NULL REFERENCES quote_snapshots(quote_id),
+            sku_id TEXT NOT NULL REFERENCES skus(sku_id),
+            quantity INTEGER NOT NULL,
+            coupon_code TEXT,
+            subtotal_cents INTEGER NOT NULL,
+            discount_cents INTEGER NOT NULL,
+            final_price_cents INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'CONFIRMED',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    conn.commit()
+
+
+def import_catalog_jsonl(
+    conn: sqlite3.Connection,
+    catalog_path: str | Path,
+    *,
+    rebuild: bool = True,
+) -> int:
+    path = Path(catalog_path)
+    init_db(conn)
+    if rebuild:
+        conn.execute("DELETE FROM products_fts;")
+        conn.execute("DELETE FROM products;")
+        conn.commit()
+
+    prod_batch: list[tuple[Any, ...]] = []
+    fts_batch: list[tuple[str, str, str, str, str, str, str]] = []
+    count = 0
+
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            asin = str(item["parent_asin"])
+            title = _to_flat_text(item.get("title")).strip()
+            price_usd = _parse_float(item.get("price"))
+            store = _to_flat_text(item.get("store")).strip()
+            categories = _ensure_list(item.get("categories"))
+            features = _ensure_list(item.get("features"))
+            description = _ensure_list(item.get("description"))
+            details = _ensure_dict(item.get("details"))
+            avg_rating = _parse_float(item.get("average_rating"))
+            rating_num = _parse_int(item.get("rating_number"))
+
+            cat_txt = _to_flat_text(categories)
+            feat_txt = _to_flat_text(features)
+            det_txt = _to_flat_text(details)
+            desc_txt = _to_flat_text(description)
+            raw_text = " ".join(x for x in (title, cat_txt, store, feat_txt, det_txt) if x)
+
+            prod_batch.append(
+                (
+                    asin,
+                    title,
+                    price_usd,
+                    store,
+                    json.dumps(categories, ensure_ascii=False),
+                    json.dumps(features, ensure_ascii=False),
+                    json.dumps(description, ensure_ascii=False),
+                    json.dumps(details, ensure_ascii=False),
+                    avg_rating,
+                    rating_num,
+                    raw_text,
+                )
+            )
+            fts_batch.append((asin, title, cat_txt, feat_txt, det_txt, store, desc_txt))
+            count += 1
+
+            if len(prod_batch) >= 2000:
+                _flush_batches(conn, prod_batch, fts_batch)
+
+    if prod_batch:
+        _flush_batches(conn, prod_batch, fts_batch)
+
+    conn.commit()
+    return count
+
+
+def _flush_batches(
+    conn: sqlite3.Connection,
+    prod_batch: list[tuple[Any, ...]],
+    fts_batch: list[tuple[str, str, str, str, str, str, str]],
+) -> None:
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO products (
+            parent_asin, title, price_usd, store,
+            categories_json, features_json, description_json, details_json,
+            average_rating, rating_number, raw_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        prod_batch,
+    )
+    conn.executemany(
+        "INSERT INTO products_fts VALUES (?, ?, ?, ?, ?, ?, ?)",
+        fts_batch,
+    )
+    prod_batch.clear()
+    fts_batch.clear()
+
+
+def row_to_product(row: sqlite3.Row, usd_to_cny: float = 7.25) -> ProductRecord:
+    price_usd = row["price_usd"]
+    title_zh = row["title_zh"] if "title_zh" in row.keys() else None
+    return ProductRecord(
+        parent_asin=row["parent_asin"],
+        title=row["title"],
+        title_zh=title_zh,
+        price_usd=price_usd,
+        price_cny=round(price_usd * usd_to_cny, 2) if price_usd is not None else None,
+        store=row["store"],
+        categories=json.loads(row["categories_json"]),
+        features=json.loads(row["features_json"]),
+        description=json.loads(row["description_json"]),
+        details=json.loads(row["details_json"]),
+        average_rating=row["average_rating"],
+        rating_number=row["rating_number"],
+    )
+
+
+def get_product(
+    conn: sqlite3.Connection,
+    parent_asin: str,
+    usd_to_cny: float = 7.25,
+) -> ProductRecord | None:
+    row = conn.execute(
+        """
+        SELECT p.*, t.title_zh
+        FROM products p
+        LEFT JOIN title_translations t ON p.parent_asin = t.parent_asin
+        WHERE p.parent_asin = ?
+        """,
+        (parent_asin,),
+    ).fetchone()
+    return row_to_product(row, usd_to_cny) if row else None
+
+
+def get_catalog_coverage(conn: sqlite3.Connection) -> CatalogCoverageStats:
+    row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN price_usd IS NOT NULL THEN 1 ELSE 0 END) AS with_price,
+            SUM(CASE WHEN average_rating IS NOT NULL THEN 1 ELSE 0 END) AS with_rating,
+            SUM(CASE WHEN store != '' THEN 1 ELSE 0 END) AS with_store,
+            SUM(CASE WHEN features_json != '[]' THEN 1 ELSE 0 END) AS with_features,
+            SUM(CASE WHEN description_json != '[]' THEN 1 ELSE 0 END) AS with_description,
+            SUM(CASE WHEN details_json != '{}' THEN 1 ELSE 0 END) AS with_details,
+            MIN(price_usd) AS min_p,
+            MAX(price_usd) AS max_p
+        FROM products
+        """
+    ).fetchone()
+    total = int(row["total"] or 0)
+    with_price = int(row["with_price"] or 0)
+    median_p = None
+    if with_price > 0:
+        med_row = conn.execute(
+            "SELECT price_usd FROM products WHERE price_usd IS NOT NULL "
+            "ORDER BY price_usd LIMIT 1 OFFSET ?",
+            (with_price // 2,),
+        ).fetchone()
+        if med_row:
+            median_p = float(med_row["price_usd"])
+    return CatalogCoverageStats(
+        total_products=total,
+        with_price=with_price,
+        with_rating=int(row["with_rating"] or 0),
+        with_store=int(row["with_store"] or 0),
+        with_features=int(row["with_features"] or 0),
+        with_description=int(row["with_description"] or 0),
+        with_details=int(row["with_details"] or 0),
+        price_min_usd=float(row["min_p"]) if row["min_p"] is not None else None,
+        price_max_usd=float(row["max_p"]) if row["max_p"] is not None else None,
+        price_median_usd=median_p,
+    )

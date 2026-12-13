@@ -1,0 +1,1 @@
+"""ShelfScout backend package."""
