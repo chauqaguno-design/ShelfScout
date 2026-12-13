@@ -144,6 +144,18 @@ V1 暴露出两类确定性坏例：口语“不要黑色了”漏写 `exclude_t
 
 跨会话长期记忆与代购隔离实测 **4 / 4 全通过**；原封不动复跑 M5 20×3 回归达到 **`pass@1 = 100% (20/20)`**、**`pass@3 = 100%`**、注入红队 **12 / 12 全过**、Append-Only Prefix Cache 升至 **85.7%**（总通过 57/60，详见报告诚实复盘）。
 
+### 第三方官方 Holdout 盲测集（40 场 · 221 轮真 DeepSeek 端到端实测）
+
+运行 `uv run python scripts/eval_holdout_live.py --split holdout --workers 5` 将真实 `ShoppingLeadAgent(deepseek-chat)` 接入**一行未改的 TikTok TechJam 2026 官方 `local_evaluator.py`**（[原始 JSON](docs/eval_holdout_live_deepseek.json)），在同一批严格留出的 40 场 Holdout 会话上做三方对照：
+
+| 40 场官方 Holdout 留出集 | Hit@10 | MRR | MTTC | TechnicalScore | buying | browsing | intent_override | boundary |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 官方基线 `E0_starter_bm25` | 20.0% | 0.1142 | 9.150 | 0.1713 | 31.3% | 6.3% | 33.3% | 0.0% |
+| 确定性策略 `E2_fixed_clarify`（零 LLM） | 97.5% | 0.6462 | 4.525 | 0.8109 | 100.0% | 100.0% | 83.3% | 100.0% |
+| **真 DeepSeek `ShoppingLeadAgent`** | **75.0%** | **0.6163** | **5.775** | **0.6644** | **75.0%** | **62.5%** | **100.0% (MRR 0.875)** | **100.0% (MRR 0.667)** |
+
+221 轮真实多轮对话零异常报错，平均单轮耗时 `1.73s`，Append-Only Prefix Cache 命中率 **83.0%**，40 场总 API 花费 **$0.20**（约 ¥1.45）。相比官方基线 Hit@10 提升 **+55.0 pp（3.75×）**、MRR 提升 **5.4×**，且在最考验语义理解的**中途改口（`intent_override` 6/6，MRR 0.875）与无偏好边界（`boundary` 2/2）上反超了固定规则策略**。
+
 ## 里程碑
 
 | 阶段 | 状态 | 范围 |
