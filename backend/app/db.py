@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from app.schemas import CatalogCoverageStats, ProductRecord
+from app.schemas import CatalogCoverageStats, LLMUsage, PreferenceLedger, ProductRecord, TraceStep
 
 
 def _to_flat_text(value: Any) -> str:
@@ -154,9 +154,67 @@ def init_db(conn: sqlite3.Connection) -> None:
             status TEXT NOT NULL DEFAULT 'CONFIRMED',
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            preferences_json TEXT NOT NULL,
+            messages_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS traces (
+            trace_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            turn_index INTEGER NOT NULL,
+            user_message TEXT NOT NULL,
+            trace_json TEXT NOT NULL,
+            usage_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
         """
     )
     conn.commit()
+
+
+def load_session(conn: sqlite3.Connection, session_id: str) -> tuple[PreferenceLedger, list[dict]]:
+    row = conn.execute(
+        "SELECT preferences_json, messages_json FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    if row is None:
+        return PreferenceLedger(), []
+    return PreferenceLedger.model_validate_json(row[0]), json.loads(row[1])
+
+
+def save_session(
+    conn: sqlite3.Connection, session_id: str, ledger: PreferenceLedger, messages: list[dict]
+) -> None:
+    conn.execute(
+        """INSERT INTO sessions(session_id, preferences_json, messages_json) VALUES (?, ?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET preferences_json = excluded.preferences_json,
+               messages_json = excluded.messages_json, updated_at = CURRENT_TIMESTAMP""",
+        (session_id, ledger.model_dump_json(), json.dumps(messages, ensure_ascii=False)),
+    )
+
+
+def save_trace(
+    conn: sqlite3.Connection,
+    session_id: str,
+    turn_index: int,
+    user_message: str,
+    trace: list[TraceStep],
+    usage: LLMUsage,
+) -> None:
+    conn.execute(
+        """INSERT INTO traces(session_id, turn_index, user_message, trace_json, usage_json)
+           VALUES (?, ?, ?, ?, ?)""",
+        (
+            session_id,
+            turn_index,
+            user_message,
+            json.dumps([step.model_dump() for step in trace], ensure_ascii=False),
+            usage.model_dump_json(),
+        ),
+    )
 
 
 def import_catalog_jsonl(

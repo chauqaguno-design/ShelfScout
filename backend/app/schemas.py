@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -72,3 +72,60 @@ class SearchResponse(BaseModel):
     relaxation_options: list[RelaxationOption] = Field(default_factory=list)
     suggested_attribute: str | None = None
     attribute_spreads: list[AttributeSpread] = Field(default_factory=list)
+
+
+class PreferenceLedger(BaseModel):
+    category: str | None = None
+    hard_constraints: dict[str, str] = Field(default_factory=dict)
+    soft_preferences: list[str] = Field(default_factory=list)
+    excluded_terms: list[str] = Field(default_factory=list)
+    max_price_usd: float | None = None
+    min_price_usd: float | None = None
+    min_rating: float | None = None
+    revoked_history: list[str] = Field(default_factory=list)
+
+
+class CompareItem(BaseModel):
+    parent_asin: str
+    title: str
+    price_display: str
+    rating_display: str
+    pros: list[str]
+    cons: list[str]
+    attributes: dict[str, str]
+
+
+class CompareReport(BaseModel):
+    summary: str
+    items: list[CompareItem]
+    recommendation: str
+    missing_fields_note: str = ""
+
+
+class LLMUsage(BaseModel):
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: int = 0
+
+
+class TraceStep(BaseModel):
+    step: int
+    kind: Literal["precheck", "llm_turn", "tool_call", "subagent_compare", "guard"]
+    name: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
+    error: str | None = None
+    duration_ms: int = 0
+    usage: LLMUsage | None = None
+
+
+class AgentTurnResult(BaseModel):
+    session_id: str
+    reply: str
+    ask_attribute: str | None = None
+    products: list[ProductRecord] = Field(default_factory=list)
+    compare_report: CompareReport | None = None
+    preferences: PreferenceLedger
+    trace: list[TraceStep] = Field(default_factory=list)
+    usage: LLMUsage
