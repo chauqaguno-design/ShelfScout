@@ -20,6 +20,7 @@ from app.checkout import (
     seed_default_coupons, simulate_sku_drift,
 )
 from app.config import settings
+from app import db, memory
 from app.db import connect_db, get_product, init_db, load_session
 from app.llm import DeepSeekClient
 from app.schemas import OrderRecord, QuoteSnapshot, SkuInfo
@@ -28,6 +29,21 @@ from app.schemas import OrderRecord, QuoteSnapshot, SkuInfo
 class ChatStreamRequest(BaseModel):
     session_id: str
     message: str
+
+
+class MemoryUpsertRequest(BaseModel):
+    value: str
+    source: str = "manual"
+
+
+class PreferencePatchRequest(BaseModel):
+    remove_excluded: str | None = None
+    remove_hard_key: str | None = None
+    remove_soft: str | None = None
+    clear_max_price: bool = False
+    clear_min_price: bool = False
+    clear_min_rating: bool = False
+    clear_category: bool = False
 
 
 class CheckoutConfirmRequest(BaseModel):
@@ -140,7 +156,14 @@ def create_app(
                     yield _sse("compare_report", result.compare_report.model_dump())
                 if card:
                     yield _sse("quote_card", card)
+                if result.bundle_estimate:
+                    yield _sse("bundle_plan", result.bundle_estimate.model_dump())
+                if result.suggestions:
+                    yield _sse("suggestions", {"items": result.suggestions})
+                if result.saved_memories:
+                    yield _sse("memory_saved", {"items": [m.model_dump() for m in result.saved_memories]})
                 yield _sse("trace", {
+                    "loaded_skills": result.loaded_skills,
                     "steps": [s.model_dump() for s in result.trace],
                     "usage": result.usage.model_dump(),
                     "preferences": result.preferences.model_dump(),
@@ -201,6 +224,47 @@ def create_app(
                 "before": before.model_dump(), "after": after.model_dump(),
             }
 
+    @api.get("/api/memories")
+    def memories():
+        with closing(connect_db(path)) as conn:
+            return {"items": [m.model_dump() for m in db.list_user_memories(conn)]}
+
+    @api.put("/api/memories/{key}")
+    def put_memory(key: str, req: MemoryUpsertRequest):
+        try:
+            key, value = memory.validate_and_normalize_memory(key, req.value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        with closing(connect_db(path)) as conn:
+            return db.upsert_user_memory(conn, key, value, req.source)
+
+    @api.delete("/api/memories/{key}")
+    def delete_memory(key: str):
+        with closing(connect_db(path)) as conn:
+            db.delete_user_memory(conn, key)
+            return {"ok": True, "key": key}
+
+    @api.delete("/api/memories")
+    def clear_memories():
+        with closing(connect_db(path)) as conn:
+            return {"ok": True, "deleted": db.clear_user_memories(conn)}
+
+    @api.patch("/api/sessions/{session_id}/preferences")
+    def patch_preferences(session_id: str, req: PreferencePatchRequest):
+        with session_lock(session_id), closing(connect_db(path)) as conn:
+            ledger, history = load_session(conn, session_id)
+            ledger.excluded_terms = [v for v in ledger.excluded_terms if v != req.remove_excluded]
+            ledger.soft_preferences = [v for v in ledger.soft_preferences if v != req.remove_soft]
+            ledger.hard_constraints.pop(req.remove_hard_key, None)
+            for field in ("max_price_usd", "min_price_usd", "min_rating", "category"):
+                if getattr(req, "clear_" + field.removesuffix("_usd")):
+                    setattr(ledger, field, None)
+            with conn:
+                db.save_session(conn, session_id, ledger, history)
+            with suppress(Exception):
+                cache.delete(f"shelfscout:session:{session_id}")
+            return ledger
+
     @api.get("/api/sessions/{session_id}")
     def session(session_id: str):
         with closing(connect_db(path)) as conn:
@@ -226,6 +290,7 @@ def create_app(
                 traces.append(trace)
             return {
                 "session_id": session_id, "preferences": ledger, "history": history,
+                "memories": [m.model_dump() for m in db.list_user_memories(conn)],
                 "pending_quote": pending, "orders": [OrderRecord(**dict(o)) for o in orders],
                 "recent_traces": traces, "active_coupons": list_active_coupons(conn),
             }

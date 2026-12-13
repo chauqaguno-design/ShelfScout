@@ -150,7 +150,7 @@ def test_timeout_retry_and_binding(db):
 @pytest.mark.parametrize("change", [False, True])
 def test_draft_only(db, change):
     names = {s["function"]["name"] for s in TOOL_SCHEMAS}
-    assert len(names) == 6 and "confirm_order" not in names
+    assert len(names) == 8 and "confirm_order" not in names
     assert "error" in execute_tool(db, "confirm_order", {}, PreferenceLedger(), compare=None)[0]
     calls = [ToolCall("a", "list_skus_and_coupons", {"parent_asin": "A"}),
              ToolCall("b", "create_order_quote", {"sku_id": SKU}),

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from app.schemas import CatalogCoverageStats, LLMUsage, PreferenceLedger, ProductRecord, TraceStep
+from app.schemas import MemoryFact
 
 
 def _to_flat_text(value: Any) -> str:
@@ -155,10 +156,18 @@ def init_db(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
+        CREATE TABLE IF NOT EXISTS user_memories (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'explicit',
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS sessions (
             session_id TEXT PRIMARY KEY,
             preferences_json TEXT NOT NULL,
             messages_json TEXT NOT NULL,
+            recent_asins_json TEXT NOT NULL DEFAULT '{}',
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -173,7 +182,44 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    if not any(row[1] == "recent_asins_json" for row in conn.execute("PRAGMA table_info(sessions)")):
+        conn.execute("ALTER TABLE sessions ADD COLUMN recent_asins_json TEXT NOT NULL DEFAULT '{}'")
     conn.commit()
+
+
+def list_user_memories(conn) -> list[MemoryFact]:
+    return [MemoryFact(**dict(r)) for r in conn.execute("SELECT * FROM user_memories ORDER BY key")]
+
+
+def upsert_user_memory(conn, key, value, source="explicit") -> MemoryFact:
+    with conn:
+        row = conn.execute(
+            """INSERT INTO user_memories(key,value,source) VALUES (?,?,?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value, source=excluded.source,
+               updated_at=CURRENT_TIMESTAMP RETURNING *""", (key, value, source)
+        ).fetchone()
+        return MemoryFact(**dict(row))
+
+
+def delete_user_memory(conn, key) -> bool:
+    with conn:
+        return conn.execute("DELETE FROM user_memories WHERE key=?", (key,)).rowcount > 0
+
+
+def clear_user_memories(conn) -> int:
+    with conn:
+        return conn.execute("DELETE FROM user_memories").rowcount
+
+
+def load_recent_asins(conn, session_id) -> dict[str, list[str]]:
+    row = conn.execute("SELECT recent_asins_json FROM sessions WHERE session_id=?",
+                       (session_id,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def save_recent_asins(conn, session_id, recent: dict[str, list[str]]) -> None:
+    conn.execute("UPDATE sessions SET recent_asins_json=? WHERE session_id=?",
+                 (json.dumps(recent), session_id))
 
 
 def load_session(conn: sqlite3.Connection, session_id: str) -> tuple[PreferenceLedger, list[dict]]:

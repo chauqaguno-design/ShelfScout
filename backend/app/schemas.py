@@ -173,12 +173,40 @@ class OrderRecord(BaseModel):
     created_at: str
 
 
+class MemoryFact(BaseModel):
+    key: str
+    value: str
+    source: str = "explicit"
+    updated_at: str = ""
+
+
+class BundleItem(BaseModel):
+    parent_asin: str
+    title: str
+    price_usd: float
+    price_cents: int
+
+
+class BundleEstimate(BaseModel):
+    items: list[BundleItem]
+    missing_price_asins: list[str] = Field(default_factory=list)
+    subtotal_cents: int
+    best_coupon_code: str | None = None
+    discount_cents: int = 0
+    final_price_cents: int
+    budget_usd: float | None = None
+    within_budget: bool | None = None
+    next_coupon_code: str | None = None
+    amount_to_next_coupon_cents: int | None = None
+
+
 class ConfirmOrderResult(BaseModel):
     ok: bool
     order: OrderRecord | None = None
     idempotent_replay: bool = False
     error_code: str | None = None
     substitutes: list[ProductRecord] = Field(default_factory=list)
+    current_sku: SkuInfo | None = None
 
 
 class AgentTurnResult(BaseModel):
@@ -188,6 +216,10 @@ class AgentTurnResult(BaseModel):
     products: list[ProductRecord] = Field(default_factory=list)
     compare_report: CompareReport | None = None
     pending_quote: QuoteSnapshot | None = None
+    suggestions: list[str] = Field(default_factory=list)
+    loaded_skills: list[str] = Field(default_factory=list)
+    bundle_estimate: BundleEstimate | None = None
+    saved_memories: list[MemoryFact] = Field(default_factory=list)
     preferences: PreferenceLedger
     trace: list[TraceStep] = Field(default_factory=list)
     usage: LLMUsage

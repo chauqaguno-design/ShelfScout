@@ -245,7 +245,9 @@ def confirm_order(
     # Release the write lock before catalog search or simulated response loss.
     if drift:
         alternatives = find_substitutes(conn, sku.parent_asin, q.unit_price_cents / 100)
-        return ConfirmOrderResult(ok=False, error_code=drift, substitutes=alternatives)
+        return ConfirmOrderResult(
+            ok=False, error_code=drift, substitutes=alternatives, current_sku=sku
+        )
     if simulate_timeout_after_commit:
         raise SimulatedPostCommitTimeout("Order committed before response timeout")
     return ConfirmOrderResult(ok=True, order=order)

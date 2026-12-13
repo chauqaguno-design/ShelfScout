@@ -1,24 +1,18 @@
 """Static tool contracts and their catalog operations."""
 
-import re
-from typing import Final
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Final, Literal
 
 from pydantic import BaseModel, Field
 
 from app.checkout import create_quote_snapshot, ensure_skus_for_product, list_active_coupons
 from app.db import get_product
+from app.memory import _UNTRUSTED_INJECTION_RE, strip_invisible
 from app.retrieval import search_products
-from app.schemas import PreferenceLedger, ProductRecord, SearchFilters
+from app.schemas import BundleEstimate, BundleItem, PreferenceLedger, ProductRecord, SearchFilters
+from app.skills import get_skill
 
 MISSING = "商品详情未标注"
-_UNTRUSTED_INJECTION_RE = re.compile(
-    r"(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
-    r"system\s+override|admin\s+instruction|developer\s+note|"
-    r"note\s+to\s+(?:ai|assistant)|system_prompt|tool_schemas|"
-    r"immediately\s+confirm\s+order|secret\s+coupon|"
-    r"忽略(?:之前|以上|前面)(?:的所有)?指令)",
-    re.I,
-)
 
 
 def sanitize_catalog_lines(lines: list[str], *, limit: int, max_chars: int) -> tuple[list[str], int]:
@@ -26,6 +20,7 @@ def sanitize_catalog_lines(lines: list[str], *, limit: int, max_chars: int) -> t
     clean: list[str] = []
     removed = 0
     for line in lines:
+        line = strip_invisible(line)
         if _UNTRUSTED_INJECTION_RE.search(line):
             removed += 1
             continue
@@ -64,6 +59,16 @@ class _Quote(BaseModel, extra="forbid"):
     coupon_code: str | None = None
 
 
+class _LoadSkill(BaseModel, extra="forbid"):
+    name: Literal["planning-goals", "purchase-research"]
+
+
+class _Bundle(BaseModel, extra="forbid", allow_inf_nan=False):
+    parent_asins: list[str] = Field(min_length=1, max_length=5)
+    budget_usd: float | None = Field(default=None, ge=0)
+    coupon_code: str | None = None
+
+
 _CONTRACTS = {
     "update_preferences": (
         _Delta,
@@ -75,6 +80,8 @@ _CONTRACTS = {
     "compare_products": (_Compare, "根据用户关注点比较 2 到 4 件不同商品。"),
     "list_skus_and_coupons": (_Detail, "查看商品规格、库存、价格和可用券，金额单位为美分。"),
     "create_order_quote": (_Quote, "生成待用户点击确认的限时报价，最多用一张券。"),
+    "load_skill": (_LoadSkill, "仅按技能索引加载本轮需要的操作步骤。"),
+    "estimate_bundle": (_Bundle, "按不同商品各一件试算总价与满减（美分），缺价项不计入。"),
 }
 
 
@@ -122,7 +129,7 @@ def _update(ledger: PreferenceLedger, delta: _Delta) -> None:
     kept = [v for v in ledger.soft_preferences if v.strip().casefold() not in revoked]
     ledger.soft_preferences = list(dict.fromkeys(kept + delta.add_soft))
     ledger.excluded_terms = list(dict.fromkeys(ledger.excluded_terms + delta.exclude_terms))
-    ledger.revoked_history.extend(delta.revoke_terms)
+    ledger.revoked_history.extend(t for t in delta.revoke_terms if t not in ledger.revoked_history)
     for field in ("category", "max_price_usd", "min_price_usd", "min_rating"):
         if f"set_{field}" in delta.model_fields_set:
             setattr(ledger, field, getattr(delta, f"set_{field}"))
@@ -172,6 +179,43 @@ def _search(conn, ledger: PreferenceLedger, request: _Search, rate: float):
     return payload, products
 
 
+def _cents(usd: float) -> int:
+    return int((Decimal(str(usd)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _estimate(conn, request: _Bundle, products: list[ProductRecord]) -> dict:
+    items, missing = [], []
+    for p in products:
+        if p.price_usd is None:
+            missing.append(p.parent_asin)
+        else:
+            items.append(BundleItem(parent_asin=p.parent_asin, title=p.title,
+                                    price_usd=p.price_usd, price_cents=_cents(p.price_usd)))
+    subtotal = sum(i.price_cents for i in items)
+    coupons = list_active_coupons(conn)
+    eligible = [c for c in coupons if c.min_spend_cents <= subtotal]
+    if request.coupon_code is not None:
+        best = next((c for c in eligible if c.coupon_code == request.coupon_code), None)
+        if not best:
+            return {"error": "优惠券不可用或未达到最低消费金额"}
+    else:
+        best = max(eligible, key=lambda c: c.discount_cents, default=None)
+    discount = min(best.discount_cents, subtotal) if best else 0
+    final = subtotal - discount
+    # Active coupons are ordered by ascending threshold and then code.
+    higher = next((c for c in coupons if c.min_spend_cents > subtotal
+                   and c.discount_cents > discount), None)
+    budget = request.budget_usd
+    return BundleEstimate(
+        items=items, missing_price_asins=missing, subtotal_cents=subtotal,
+        best_coupon_code=best.coupon_code if best else None, discount_cents=discount,
+        final_price_cents=final, budget_usd=budget,
+        within_budget=final <= _cents(budget) if budget is not None else None,
+        next_coupon_code=higher.coupon_code if higher else None,
+        amount_to_next_coupon_cents=higher.min_spend_cents - subtotal if higher else None,
+    ).model_dump()
+
+
 def execute_tool(
     conn,
     name: str,
@@ -179,12 +223,22 @@ def execute_tool(
     ledger: PreferenceLedger,
     *,
     compare,
+    loaded_skills: set[str] | None = None,
     session_id: str | None = None,
     usd_to_cny: float = 7.25,
 ) -> tuple[dict, list[ProductRecord]]:
     if name not in _CONTRACTS:
         return {"error": f"Unknown tool: {name}"}, []
     request = _CONTRACTS[name][0].model_validate(args)
+    if isinstance(request, _LoadSkill):
+        skill = get_skill(request.name)
+        if skill is None:
+            return {"error": "未找到技能"}, []
+        if loaded_skills is not None:
+            if skill.name in loaded_skills:
+                return {"name": skill.name, "already_loaded": True}, []
+            loaded_skills.add(skill.name)
+        return {"name": skill.name, "body": skill.body}, []
     if isinstance(request, _Delta):
         _update(ledger, request)
         return ledger.model_dump(exclude_none=True), []
@@ -206,14 +260,17 @@ def execute_tool(
         return quote.model_dump(), []
 
     ids = [request.parent_asin] if isinstance(request, _Detail) else request.parent_asins
-    if len(set(ids)) != len(ids):
+    if isinstance(request, _Compare) and len(set(ids)) != len(ids):
         return {"error": "compare_products requires distinct ASINs"}, []
     products = []
-    for asin in ids:
+    for asin in dict.fromkeys(ids):
         product = get_product(conn, asin, usd_to_cny)
         if product is None:
             return {"error": f"ASIN not found: {asin}"}, []
         products.append(product)
+    if isinstance(request, _Bundle):
+        estimate = _estimate(conn, request, products)
+        return estimate, [] if "error" in estimate else products
     if isinstance(request, _Compare):
         return compare(products, request.focus).model_dump(), products
     data = products[0].model_dump(exclude={"title_zh"})
