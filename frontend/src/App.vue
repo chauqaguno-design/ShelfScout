@@ -262,7 +262,7 @@ async function drill(mode: DriftMode) {
                 </span>
               </div>
               <button v-for="item in m.bundle.items" :key="item.parent_asin" class="bundle-item" @click="asin = item.parent_asin">
-                <span>{{ item.title }}</span><b>{{ usd(item.price_cents) }}</b><Icon name="eye"/>
+                <span>{{ item.title_zh || item.title }}</span><b>{{ usd(item.price_cents) }}</b><Icon name="eye"/>
               </button>
               <div v-if="m.bundle.missing_price_asins.length" class="notice warning row">缺少标价，未计入估算
                 <button v-for="id in m.bundle.missing_price_asins" :key="id" class="link" @click="asin = id">{{ id }}</button>

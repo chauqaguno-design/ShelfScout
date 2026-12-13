@@ -3,7 +3,7 @@
 面向跨境购物的对话式 AI Agent。用户用中文描述需求，寻架从英文商品目录中找货、比较候选并展示报价。下单前必须由用户确认，提交时复核价格与库存。
 
 技术栈为 Python 3.12、FastAPI、DeepSeek、SQLite（WAL / FTS5）、可选 Redis 和 Vue 3。
-M6 在原有受控交易闭环上进一步对齐 Anthropic `commerce-agents` 架构思路：引入按需加载的 `SKILL.md`（`planning-goals` 多商品凑单规划 + `purchase-research` 深度研究）、确定性整数分组合试算 `estimate_bundle`、Append-Only 冻结快照上下文与高水位应急折叠、轻量本地 SQLite 长期记忆（单用户本机演示模式，多用户部署需自行增加认证、隔离与并发控制）、共享商品证据抽屉 `ProductDrawer`、每轮快捷追问 Chips 及报价漂移新旧差价恢复。
+M6 在原有受控交易闭环上进一步对齐 Anthropic `commerce-agents` 架构思路：引入按需加载的 `SKILL.md`（`planning-goals` 多商品凑单规划 + `purchase-research` 深度研究）、确定性整数分组合试算 `estimate_bundle`、Append-Only 冻结快照上下文与高水位应急折叠、轻量本地 SQLite 长期记忆（单用户本机演示模式，多用户部署需自行增加认证、隔离与并发控制）、Cache-Aside 批量懒加载中文标题翻译（落库 `title_translations`，实测 10 件冷译 1.65s / $0.00043、热缓存命中 0.07ms / 0 次模型调用，详情抽屉保留 Amazon 英文原名）、共享商品证据抽屉 `ProductDrawer`、每轮快捷追问 Chips 及报价漂移新旧差价恢复。
 
 ## 快速开始
 
@@ -166,4 +166,4 @@ V1 暴露出两类确定性坏例：口语“不要黑色了”漏写 `exclude_t
 | M3 | 已完成 | 限时报价、漂移拦截、幂等下单与 B 轨 40 × 3 评测 |
 | M4 | 已完成 | FastAPI + Vue 3 工作台、SSE 对话、人工确认、故障演练与调用追踪 |
 | M5 | 已完成 | 真 DeepSeek 20 × 3 端到端与间接注入红队评测（V1 90.0% → V2 96.7%） |
-| M6 | 已完成 | 渐进式 `SKILL.md` + 确定性组合试算 + Append-Only 上下文 + 轻量跨会话记忆 + `ProductDrawer` 与快捷 Chips，70 项后端测试通过 |
+| M6 | 已完成 | 渐进式 `SKILL.md` + 确定性组合试算 + Append-Only 上下文 + 轻量跨会话记忆 + Cache-Aside 懒翻译 + `ProductDrawer` 与快捷 Chips，75 项后端测试通过 |

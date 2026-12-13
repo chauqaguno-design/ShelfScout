@@ -183,6 +183,7 @@ class MemoryFact(BaseModel):
 class BundleItem(BaseModel):
     parent_asin: str
     title: str
+    title_zh: str | None = None
     price_usd: float
     price_cents: int
 

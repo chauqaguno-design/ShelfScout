@@ -125,7 +125,7 @@ export interface PreferencePatchRequest {
   clear_min_rating?: boolean
   clear_category?: boolean
 }
-export interface BundleItem { parent_asin: string; title: string; price_usd: number; price_cents: number }
+export interface BundleItem { parent_asin: string; title: string; title_zh?: string | null; price_usd: number; price_cents: number }
 export interface BundleEstimate {
   items: BundleItem[]
   missing_price_asins: string[]

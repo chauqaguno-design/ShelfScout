@@ -159,6 +159,9 @@ body:has(.evidence[open]) { overflow: hidden }
 .evidence-head { position: sticky; top: 0; background: white; padding-top: 22px; border-bottom: 1px solid var(--line); margin-bottom: 14px }
 .evidence-head button { padding: 8px }
 .evidence h2 { font-size: 18px; margin-top: 10px; display: block; max-height: 22dvh; overflow: auto }
+.evidence h2:has(+ .en-origin) { margin-bottom: 0 }
+.en-origin { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.evidence .en-origin { max-height: 16dvh; overflow: auto; margin-bottom: 14px }
 .evidence h3 { font-size: 15px; margin: 24px 0 10px }
 .evidence p { font-size: 13px; margin-bottom: 5px }
 .evidence p.row { gap: 6px 18px; color: #334155 }

@@ -23,7 +23,8 @@ from app.config import settings
 from app import db, memory
 from app.db import connect_db, get_product, init_db, load_session
 from app.llm import DeepSeekClient
-from app.schemas import OrderRecord, QuoteSnapshot, SkuInfo
+from app.schemas import OrderRecord, ProductRecord, QuoteSnapshot, SkuInfo
+from app.translate import ensure_titles_zh
 
 
 class ChatStreamRequest(BaseModel):
@@ -74,7 +75,7 @@ def _enrich_quote(conn, quote: QuoteSnapshot, usd_to_cny: float) -> dict[str, An
     return {
         "quote": quote.model_dump(),
         "sku": sku.model_dump() if sku else None,
-        "product": product.model_dump() if product else None,
+        "product": product,
     }
 
 
@@ -82,12 +83,16 @@ def create_app(
     *,
     db_path: Path | None = None,
     llm_factory: Callable[[], Any] | None = None,
+    translator_factory: Callable[[], Any] | None = None,
     cache: CacheStore | None = None,
     usd_to_cny: float | None = None,
 ) -> FastAPI:
     path = (db_path or settings.database_path).resolve()
     rate = settings.usd_to_cny_rate if usd_to_cny is None else usd_to_cny
     make_llm = llm_factory or DeepSeekClient
+    active_translator = translator_factory
+    if active_translator is None and llm_factory is None and settings.deepseek_api_key.strip():
+        active_translator = DeepSeekClient
     with closing(connect_db(path)) as conn:
         init_db(conn)
         seed_default_coupons(conn)
@@ -138,7 +143,21 @@ def create_app(
                 agent = ShoppingLeadAgent(conn, make_llm(), cache=cache, usd_to_cny=rate)
                 result = agent.run_turn(req.session_id, req.message, on_event=enqueue)
                 quote = result.pending_quote
-                return result, _enrich_quote(conn, quote, rate) if quote else None
+                card = _enrich_quote(conn, quote, rate) if quote else None
+                card_product = card["product"] if card else None
+                items = result.bundle_estimate.items if result.bundle_estimate else []
+                products_to_show = list(result.products)
+                if card_product:
+                    products_to_show.append(card_product)
+                products_to_show.extend(
+                    ProductRecord(parent_asin=item.parent_asin, title=item.title) for item in items
+                )
+                titles = ensure_titles_zh(conn, products_to_show, active_translator)
+                if card_product:
+                    card["product"] = card_product.model_dump()
+                for item in items:
+                    item.title_zh = titles.get(item.parent_asin)
+                return result, card
 
         async def stream():
             worker = asyncio.create_task(asyncio.to_thread(run))
@@ -185,10 +204,13 @@ def create_app(
     def confirm(req: CheckoutConfirmRequest):
         with closing(connect_db(path)) as conn:
             try:
-                return confirm_order(
+                res = confirm_order(
                     conn, req.session_id, req.quote_id, req.idempotency_key, cache=cache,
                     simulate_timeout_after_commit=req.simulate_timeout_after_commit,
-                ).model_dump()
+                )
+                if res.substitutes:
+                    ensure_titles_zh(conn, res.substitutes, active_translator)
+                return res.model_dump()
             except SimulatedPostCommitTimeout:
                 return JSONResponse(status_code=504, content={
                     "ok": False, "error_code": "POST_COMMIT_TIMEOUT", "retryable": True,
@@ -314,6 +336,7 @@ def create_app(
             product = get_product(conn, parent_asin, rate)
             if not product:
                 raise HTTPException(404, "Product not found")
+            ensure_titles_zh(conn, [product], active_translator)
             skus = [] if product.price_usd is None else ensure_skus_for_product(conn, parent_asin)
             return {
                 "product": product.model_dump(), "skus": [s.model_dump() for s in skus],

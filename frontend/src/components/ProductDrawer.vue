@@ -39,6 +39,7 @@ watch(() => props.asin, load, { immediate: true })
           <button autofocus aria-label="关闭商品详情" @click="emit('close')"><Icon name="x"/></button>
         </div>
         <h2 id="product-title">{{ product?.title_zh || product?.title || '商品详情与证据' }}</h2>
+        <small v-if="product?.title_zh && product.title_zh !== product.title" class="en-origin">{{ product.title }}</small>
       </div>
       <div v-if="error" class="notice danger row" role="alert">{{ error }}<button @click="load(asin)">重试</button></div>
       <p v-else-if="!product" role="status">正在查阅商品资料…</p>
