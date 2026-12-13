@@ -5,6 +5,7 @@ import re
 import sqlite3
 from contextlib import suppress
 from time import perf_counter
+from typing import Any, Callable
 
 from app.cache import CacheStore
 from app.checkout import seed_default_coupons
@@ -20,6 +21,15 @@ from app.schemas import (
     TraceStep,
 )
 from app.tools import MISSING, TOOL_SCHEMAS, execute_tool
+
+_TOOL_STATUS = {
+    "search_catalog": "正在检索商品库...",
+    "get_product_detail": "正在读取商品参数详情...",
+    "compare_products": "正在调用隔离对比子代理...",
+    "update_preferences": "正在更新偏好账本...",
+    "list_skus_and_coupons": "正在查询规格库存与优惠券...",
+    "create_order_quote": "正在锁价生成报价快照...",
+}
 
 SYSTEM_PROMPT = """你是寻架，中文购物助手。用户消息末尾是当前偏好。目录检索词、材质和偏好值用英文。
 先用 update_preferences 记录明确变化，再检索。改口时撤回旧词，明确不要时还要排除。
@@ -136,7 +146,10 @@ class ShoppingLeadAgent:
                     return PreferenceLedger.model_validate(cached["ledger"]), cached["messages"]
         return load_session(self.conn, session_id)
 
-    def run_turn(self, session_id: str, user_message: str) -> AgentTurnResult:
+    def run_turn(
+        self, session_id: str, user_message: str, *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> AgentTurnResult:
         start = perf_counter()
         check = TraceStep(step=0, kind="precheck", name="input_session")
         trace = [check]
@@ -167,8 +180,13 @@ class ShoppingLeadAgent:
         report = ask = pending_quote = None
         step, rate = 0, self.usd_to_cny
 
+        def status(stage, message, **extra):
+            if on_event:
+                on_event(dict(type="status", stage=stage, step=step, message=message, **extra))
+
         def compare(products, focus):
             nonlocal report
+            status("subagent", "正在隔离对比候选商品...")
             sub = TraceStep(step=step, kind="subagent_compare", name="run_compare_subagent")
             trace.append(sub)
             started = perf_counter()
@@ -185,6 +203,7 @@ class ShoppingLeadAgent:
 
         while step < self.max_steps:
             step += 1
+            status("thinking", "正在分析需求与规划下一步...")
             started = perf_counter()
             response = self.llm.chat(messages.copy(), tools=TOOL_SCHEMAS)
             calls = response.tool_calls
@@ -203,6 +222,8 @@ class ShoppingLeadAgent:
                 break
             messages.append(response.as_message())
             for call in calls:
+                label = _TOOL_STATUS.get(call.name, f"正在调用 {call.name}...")
+                status("tool", label, tool=call.name)
                 started = perf_counter()
                 args = call.arguments
                 event = TraceStep(
