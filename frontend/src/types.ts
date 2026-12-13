@@ -53,7 +53,7 @@ export interface TraceStep {
   duration_ms: number
   usage: LLMUsage | null
 }
-export interface Trace { steps: TraceStep[]; usage: LLMUsage }
+export interface Trace { steps: TraceStep[]; usage: LLMUsage; loaded_skills?: string[] }
 export interface SavedTrace extends Trace {
   trace_id: number; session_id: string; turn_index: number; user_message: string; created_at: string
 }
@@ -112,6 +112,31 @@ export interface ConfirmOrderResult {
   idempotent_replay: boolean
   error_code: string | null
   substitutes: ProductRecord[]
+  current_sku?: SkuInfo | null
+}
+export interface ProductDetailResponse { product: ProductRecord; skus: SkuInfo[]; active_coupons: CouponInfo[] }
+export interface MemoryFact { key: string; value: string; source: string; updated_at: string }
+export interface PreferencePatchRequest {
+  remove_excluded?: string
+  remove_hard_key?: string
+  remove_soft?: string
+  clear_max_price?: boolean
+  clear_min_price?: boolean
+  clear_min_rating?: boolean
+  clear_category?: boolean
+}
+export interface BundleItem { parent_asin: string; title: string; price_usd: number; price_cents: number }
+export interface BundleEstimate {
+  items: BundleItem[]
+  missing_price_asins: string[]
+  subtotal_cents: number
+  best_coupon_code: string | null
+  discount_cents: number
+  final_price_cents: number
+  budget_usd: number | null
+  within_budget: boolean | null
+  next_coupon_code: string | null
+  amount_to_next_coupon_cents: number | null
 }
 export interface PostCommitTimeout {
   ok: false; error_code: 'POST_COMMIT_TIMEOUT'; retryable: true; idempotency_key: string; message: string
@@ -126,11 +151,22 @@ export interface Health {
 export interface Session {
   session_id: string
   preferences: PreferenceLedger
+  memories: MemoryFact[]
   history: { role: 'user' | 'assistant'; content: string }[]
   pending_quote: QuoteCardData | null
   orders: OrderRecord[]
   recent_traces: SavedTrace[]
   active_coupons: CouponInfo[]
+}
+export interface Message {
+  role: 'user' | 'assistant'
+  content: string
+  products?: ProductRecord[]
+  report?: CompareReport
+  card?: QuoteCardData
+  bundle?: BundleEstimate
+  skills?: string[]; suggestions?: string[]; saved?: MemoryFact[]
+  error?: string; stopped?: boolean
 }
 export interface ChatStreamRequest { session_id: string; message: string }
 interface EventPayload {
@@ -139,6 +175,9 @@ interface EventPayload {
   product_card: { products: ProductRecord[] }
   compare_report: CompareReport
   quote_card: QuoteCardData
+  bundle_plan: BundleEstimate
+  suggestions: { items: string[] }
+  memory_saved: { items: MemoryFact[] }
   trace: Trace & { preferences: PreferenceLedger; ask_attribute: string | null }
   error: { message: string }
   done: { session_id: string; ok: boolean }

@@ -7,6 +7,8 @@ const props = defineProps<{ card: QuoteCardData; rate?: number; disabled: boolea
 const emit = defineEmits<{
   confirmed: []
   pickSubstitute: [product: ProductRecord]
+  requote: [card: QuoteCardData]
+  inspectProduct: [asin: string]
   submitting: [busy: boolean]
   closed: [committed: boolean]
 }>()
@@ -19,6 +21,8 @@ const busy = ref(false)
 const cardElement = ref<HTMLElement>()
 const retry = ref('')
 const result = ref<ConfirmOrderResult>()
+const currentSku = computed(() => result.value?.current_sku)
+const asin = computed(() => sku?.parent_asin || product?.parent_asin || currentSku.value?.parent_asin)
 const expiry = new Date(quote.expires_at)
 const expired = ref(false)
 const locked = computed(() => props.disabled || busy.value)
@@ -92,12 +96,25 @@ async function submit(simulate = false) {
     <template v-else-if="result?.error_code">
       <div role="alert" class="notice danger">
         已拦截 · {{ reasons[result.error_code] || '请重新报价' }}（{{ result.error_code }}）
+        <div v-if="currentSku" class="row drift">
+          <span v-if="currentSku.price_cents !== quote.unit_price_cents">
+            原报价 {{ usd(quote.unit_price_cents) }} → 当前价 {{ usd(currentSku.price_cents) }}
+          </span>
+          <span v-if="currentSku.stock < quote.quantity">当前库存 {{ currentSku.stock }} 件</span>
+          <span v-if="currentSku.version !== quote.sku_version">版本 v{{ quote.sku_version }} → v{{ currentSku.version }}</span>
+        </div>
       </div>
+      <button v-if="['PRICE_CHANGED', 'VERSION_CONFLICT'].includes(result.error_code)" class="primary"
+        :disabled="locked" @click="emit('requote', card)">按最新价格重新询价</button>
+      <button v-else-if="result.error_code === 'OUT_OF_STOCK' && asin" @click="emit('inspectProduct', asin)">
+        <Icon name="eye"/>查看其他规格
+      </button>
       <div v-if="result.substitutes.length" class="products">
         <article v-for="p in result.substitutes" :key="p.parent_asin" class="product">
-          <strong>{{ p.title_zh || p.title }}</strong>
+          <button class="title-link" @click="emit('inspectProduct', p.parent_asin)">{{ p.title_zh || p.title }}</button>
           <small>{{ p.store }} · 评分 {{ p.average_rating ?? '暂无' }} · {{ p.parent_asin }}</small>
-          <b class="price">${{ p.price_usd?.toFixed(2) }} <small v-if="p.price_cny != null">≈ ¥{{ p.price_cny.toFixed(2) }}</small></b>
+          <b class="price">{{ p.price_usd == null ? '暂无标价' : '$' + p.price_usd.toFixed(2) }}
+            <small v-if="p.price_cny != null">≈ ¥{{ p.price_cny.toFixed(2) }}</small></b>
           <button :disabled="locked" @click="emit('pickSubstitute', p)">改选此平替报价</button>
         </article>
       </div>

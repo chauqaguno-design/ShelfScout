@@ -95,12 +95,16 @@ aside p { font-size: 13px }
 .status::before { animation: pulse 1s ease-in-out infinite alternate }
 @keyframes pulse { to { opacity: .32 } }
 .product, .quote, .report { display: flex; flex-direction: column; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 12px }
-.product strong { line-height: 1.5 }
+.product { container-type: inline-size }
 .product small { gap: 4px }
-.product svg { color: var(--amber); width: 14px; fill: #fef3c7 }
+.product small svg, .evidence p svg { color: var(--amber); width: 14px; fill: #fef3c7 }
 .price { font-size: 18px; color: var(--teal); margin-top: auto }
 .price small { margin-left: 5px; font-size: 13px }
-.product button { flex: auto; color: var(--teal); padding: 7px 8px }
+.product button:not(.title-link) { flex: auto; padding: 7px 8px; gap: 5px }
+.product button:not(:disabled, .title-link) { color: var(--teal) }
+.title-link { justify-content: start; text-align: left; border: 0; padding: 0; font-size: inherit; font-weight: 600; background: none }
+.title-link:hover { text-decoration: underline; text-underline-offset: 4px }
+@container (max-width: 282px) { .product .row > button:first-child { flex-basis: 100% } }
 .report, .quote { margin-top: 15px; padding: 18px }
 .report > div { overflow-x: auto }
 table { border-collapse: collapse; width: 100%; text-align: left; font-size: 13px }
@@ -109,20 +113,80 @@ th { background: var(--bg); font-weight: 600 }
 th:first-child { min-width: 85px; position: sticky; left: 0; max-width: 130px }
 .quote { border-color: #b6dbd4 }
 .breakdown { background: var(--bg); padding: 12px; border-radius: 9px; font-size: 13px }
-.breakdown > div { display: flex; justify-content: space-between; align-items: center; padding: 3px }
+.breakdown > div { display: flex; flex-wrap: wrap; gap: 5px 12px; justify-content: space-between; align-items: center; padding: 3px }
 .breakdown > div:last-child { margin-top: 5px; padding-top: 7px; border-top: 1px dashed #ced5dc }
 .notice { padding: 12px; margin-top: 10px; border-radius: 9px; font-size: 13px; overflow-wrap: anywhere; color: var(--teal); background: var(--mint) }
 main > .notice { margin: 0 0 16px }
 .notice .tag { background: white; margin-left: 8px }
 .danger { color: var(--red); background: #fff1f2 }
 .warning { color: #92400e; background: #fffbeb; border-left: 3px solid var(--amber) }
-.warning button { margin-top: 10px; border-color: #f3cc8d }
+.warning button:not(.link) { margin-top: 10px; border-color: #f3cc8d }
+.drift { margin-top: 5px; gap: 4px 16px; font-weight: 600 }
+.bundle { gap: 0; border-color: #c8dfdb; background: linear-gradient(#f3faf8, white 85px) }
+.bundle h3 { margin-block: 3px 10px }
+.bundle-item { text-align: left; padding: 12px 4px; border: 0; border-top: 1px solid var(--line); border-radius: 0; gap: 12px; background: none }
+.bundle-item b { margin-left: auto; white-space: nowrap }
+.bundle-item svg, .report button svg { color: var(--teal) }
+.bundle .breakdown { margin-top: 8px }
+.bundle .notice { margin: 4px 0 }
+.unlock { color: #995407; margin-top: 12px; font-size: 13px }
+.unlock svg { color: var(--amber) }
+.suggestions, .skills { margin-top: 14px }
+.suggestions button { text-align: left; border-radius: 20px; color: var(--teal); border-color: #c8dfdb }
+.suggestions button svg, .skill svg, .link svg { width: 14px; height: 14px }
+.skill { color: #066748; background: #e6f7ef; font-weight: 500; border: 1px solid #cdeedf; padding-block: 1px }
+.skills, .saved { color: var(--teal); font-size: 13px; gap: 6px }
+.saved { margin-top: 8px; border-radius: 8px; background: #f3faf8; padding: 5px 10px }
+.saved .link { margin-left: auto }
+.link { font-size: 12px; gap: 4px; border: 0; background: transparent; padding: 4px; color: var(--teal) }
+.link:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px }
+.preferences h2 { margin-bottom: 8px }
+.preferences h3 { font-size: 13px; margin-bottom: 7px; min-height: 26px }
+.preferences h3 + .row { gap: 6px }
+.preferences > .link { margin-top: 5px }
+.preferences h3:nth-of-type(2) { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px }
+.preferences .tag:not(s) { padding: 2px 3px 2px 10px; gap: 3px; max-width: 100% }
+.preferences .tag button { padding: 3px; border: none; border-radius: 50%; background: transparent; flex: none }
+.preferences .tag button:hover:not(:disabled) { background: white; color: var(--red) }
+.preferences .tag svg { width: 15px; height: 15px }
+body:has(.evidence[open]) { overflow: hidden }
+.evidence {
+  margin: 0 0 0 auto; width: min(570px, 100%); max-width: none; height: 100dvh; max-height: none;
+  border: none; padding: 0; color: var(--ink); background: var(--paper); box-shadow: -12px 0 42px #11182712;
+}
+.evidence::backdrop { background: #0f172a52 }
+.evidence > section { height: 100%; overflow: auto; overscroll-behavior: contain; padding: 0 clamp(16px, 4vw, 30px) 24px; overflow-wrap: anywhere }
+.evidence-head { position: sticky; top: 0; background: white; padding-top: 22px; border-bottom: 1px solid var(--line); margin-bottom: 14px }
+.evidence-head button { padding: 8px }
+.evidence h2 { font-size: 18px; margin-top: 10px; display: block; max-height: 22dvh; overflow: auto }
+.evidence h3 { font-size: 15px; margin: 24px 0 10px }
+.evidence p { font-size: 13px; margin-bottom: 5px }
+.evidence p.row { gap: 6px 18px; color: #334155 }
+.evidence ul { padding-left: 18px; margin: 0; line-height: 1.75 }
+.evidence li + li { margin-top: 7px }
+.evidence li::marker { color: var(--teal) }
+.evidence th, .evidence td { min-width: 0; padding: 9px 8px; line-height: 1.55; vertical-align: middle }
+.evidence th:first-child { position: static; width: 34% }
+.sku-list { overflow-x: auto }
+.sku-list th:first-child { width: auto }
+.sku-list table { white-space: nowrap }
+.sku-list td, .sku-list th { border-width: 0 0 1px }
+.sku-list small { display: block }
+.sku-list button { padding: 6px 9px; font-size: 12px }
+.sku-list button:not(:disabled) { color: var(--teal); border-color: #bbded7 }
+.evidence footer { border-top: 1px solid var(--line); margin-top: 26px; padding-top: 16px; font-size: 12px; color: var(--muted) }
+@media (prefers-reduced-motion: no-preference) {
+  .evidence[open] { animation: slide-in .2s ease-out }
+  @keyframes slide-in { from { transform: translateX(100%) } }
+}
 .drawer { padding: 18px 22px; margin-bottom: 20px; font-size: 13px; overflow-wrap: anywhere }
 .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; color: var(--muted) }
 .metrics b { display: block; font-size: 17px; color: var(--ink) }
 .drawer ol { margin-top: 12px; padding: 0; max-height: 35vh; overflow: auto }
 .drawer li { display: grid; grid-template-columns: 150px 200px 80px minmax(0, 1fr); align-items: center; gap: 8px; border-top: 1px solid var(--line); padding: 8px 0 }
 .drawer .tag { justify-self: start }
+.drawer .precheck { background: #eef3fe; color: #345992 }
+.drawer .guard { background: #fff4dd; color: #92400e }
 .drawer code { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted) }
 .drawer li > span:last-child { grid-column: 2 / -1 }
 @media (min-width: 960px) and (max-height: 810px) {

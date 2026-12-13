@@ -1,6 +1,7 @@
 import type {
   ChatEvent, ChatStreamRequest, CheckoutConfirmRequest, ConfirmOrderResult, DriftDrillRequest,
   DriftResult, Health, LLMUsage, PostCommitTimeout, Session,
+  MemoryFact, PreferenceLedger, PreferencePatchRequest, ProductDetailResponse,
 } from './types'
 
 function post(body: unknown): RequestInit {
@@ -18,12 +19,37 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 const sessionPath = (id: string) => '/sessions/' + encodeURIComponent(id)
 export const getHealth = () => request<Health>('/health')
-export const getSession = (sessionId: string) => request<Session>(sessionPath(sessionId))
-export const resetSession = (sessionId: string) =>
-  request<{ ok: true; session_id: string }>(sessionPath(sessionId) + '/reset', { method: 'POST' })
+export async function getSession(sessionId: string) {
+  const state = await request<Session>(sessionPath(sessionId))
+  // Saved traces only persist steps and usage. Recover successful skill loads for restored turns.
+  for (const trace of state.recent_traces) {
+    trace.loaded_skills ??= [...new Set(trace.steps.flatMap(s =>
+      s.name === 'load_skill' && !s.error && typeof s.args.name === 'string' ? [s.args.name] : []))]
+  }
+  return state
+}
+export const getProductDetail = (asin: string) => request<ProductDetailResponse>('/products/' + encodeURIComponent(asin))
+const memoryPath = (key: string) => '/memories/' + encodeURIComponent(key)
+export const listMemories = () => request<{ items: MemoryFact[] }>('/memories')
+export const saveMemory = (key: string, value: string) =>
+  request<MemoryFact>(memoryPath(key), { ...post({ value }), method: 'PUT' })
+export const deleteMemory = (key: string) => request<{ ok: true; key: string }>(memoryPath(key), { method: 'DELETE' })
+export const clearMemories = () => request<{ ok: true; deleted: number }>('/memories', { method: 'DELETE' })
+export const patchPreferences = (sessionId: string, patch: PreferencePatchRequest) =>
+  request<PreferenceLedger>(sessionPath(sessionId) + '/preferences', { ...post(patch), method: 'PATCH' })
 export const confirmCheckout = (req: CheckoutConfirmRequest) =>
   request<ConfirmOrderResult | PostCommitTimeout>('/checkout/confirm', post(req))
 export const triggerDrift = (req: DriftDrillRequest) => request<DriftResult>('/drill/drift', post(req))
+
+export function memoryCandidates(p?: PreferenceLedger) {
+  const facts: Record<string, string> = {}
+  if (!p) return facts
+  if (p.max_price_usd != null && p.max_price_usd >= 1 && p.max_price_usd <= 5000) facts.typical_max_budget_usd = String(p.max_price_usd)
+  if (p.hard_constraints.color) facts.preferred_color = p.hard_constraints.color
+  const material = /^(leather|wool|suede|fur|silk|polyester|nylon|cotton|linen|denim|canvas|真皮|皮革|牛皮|羊毛|麂皮|翻毛皮|皮草|毛皮|丝绸|真丝|涤纶|聚酯|尼龙|棉|纯棉)$/i
+  for (const term of p.excluded_terms) if (material.test(term)) facts.excluded_material = term
+  return facts
+}
 
 export async function streamChat(
   sessionId: string, message: string, onEvent: (event: ChatEvent) => void | Promise<void>, signal?: AbortSignal,
@@ -42,6 +68,7 @@ export async function streamChat(
       buffer = frames.pop()!
       if (done && buffer.trim()) frames.push(buffer)
       for (const frame of frames) {
+        signal?.throwIfAborted()
         const lines = frame.split(/\r?\n/)
         const type = lines.find(line => line.startsWith('event:'))?.slice(6).trim()
         const json = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n')

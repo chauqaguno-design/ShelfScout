@@ -20,10 +20,18 @@ function details(step: TraceStep) {
         <div>Completion Tokens <b>{{ usage.completion_tokens }}</b></div>
         <div>Total Latency <b>{{ usage.latency_ms }} ms</b></div>
       </div>
+      <div v-if="trace.loaded_skills?.length" class="row skills">
+        <Icon name="sparkles"/>已按需加载技能：
+        <span v-for="skill in trace.loaded_skills" :key="skill" class="tag skill">{{ skill }}</span>
+      </div>
       <ol>
         <li v-for="(step, i) in trace.steps" :key="i" :class="{ danger: step.error }">
-          <span class="tag">{{ step.kind }}</span>
-          <strong>{{ step.name }}</strong>
+          <template v-if="step.name === 'load_skill'">
+            <span class="tag skill"><Icon name="sparkles"/>load_skill</span><strong>{{ step.args.name || step.kind }}</strong>
+          </template>
+          <template v-else>
+            <span class="tag" :class="step.kind">{{ step.kind }}</span><strong>{{ step.name }}</strong>
+          </template>
           <code>{{ step.duration_ms }} ms</code>
           <code :title="details(step)">{{ details(step) }}</code>
           <span v-if="step.error">{{ step.error }}</span>
