@@ -3,23 +3,38 @@
 面向跨境购物的对话式 AI Agent。用户用中文描述需求，寻架从英文商品目录中找货、比较候选并展示报价。下单前必须由用户确认，提交时复核价格与库存。
 
 技术栈为 Python 3.12、FastAPI、DeepSeek、SQLite（WAL / FTS5）、可选 Redis 和 Vue 3。
-当前已完成 M3，支持多轮检索、比价、限时报价和用户确认后的幂等下单。离线测试无需模型密钥或 Redis。
+M4 工作台支持流式对话、商品对比、限时报价、幂等下单和故障演练。可展开「调用追踪」查看每步耗时、错误和前缀缓存命中率。
 
 ## 快速开始
 
-安装 uv 和 Python 3.12，在项目根目录依次运行以下三条命令。
+准备 uv、Python 3.12、Node.js 22 和 npm。首次运行在仓库根目录导入商品。已有完整目录可跳过下载。
 
 ```powershell
 uv sync
 uv run python scripts/download_catalog.py
-uv run python scripts/run_baseline.py
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-单独运行离线测试，无需下载商品目录。
+在根目录的 `.env` 填写 `DEEPSEEK_API_KEY`。留空 `REDIS_URL` 即使用内存缓存。在两个终端中分别从仓库根目录启动服务。
+
+**后端**（终端一）
 
 ```powershell
-uv run pytest
+uv run uvicorn app.main:app --app-dir backend --reload --port 8000
 ```
+
+**前端**（终端二，PowerShell 7 或 Bash）
+
+```sh
+cd frontend && npm install && npm run dev
+```
+
+打开 [寻架](http://localhost:5173)，Vite 会把 `/api` 转发至 [FastAPI](http://127.0.0.1:8000/docs)。使用 Windows PowerShell 5.1 时，将前端命令中的 `&&` 换成换行。
+
+点击第三条示例获取报价。选「模拟涨价 +$5」再确认下单，可查看拦截结果和平替。恢复库存原价也会更新版本，需重新报价。
+「模拟提交后超时」会在本地提交订单并扣库存。点击「用同一幂等键安全重试」取回原订单。「新会话」清空偏好和对话，保留订单。
+
+离线检查在根目录运行 `uv run pytest -q` 和 `uv run ruff check backend scripts`，无需目录、密钥或 Redis。前端在 `frontend/` 运行 `npm run build`。
 
 首次运行从 [TikTok TechJam 2026 官方仓库](https://github.com/TechJam2026/techjam-conversational-search) 下载数据与评测代码到 `data/techjam/`。
 脚本按官方 `SHA256SUMS` 校验压缩包，解压后导入 `data/shelfscout.db`。再次运行会复用校验通过的下载文件。数据来源见 [DATA_ATTRIBUTION.md](DATA_ATTRIBUTION.md)。
@@ -52,7 +67,7 @@ uv run pytest
 
 有效价格为 0.01 至 4,119.00 美元，中位数 22.88 美元。其余 39,591 件商品缺少有效价格，不能据此报价。
 
-使用原版 Starter Agent 和评测器分别运行三组会话，[全量结果](docs/baseline_m0.json)与官方公布的三项指标完全一致。
+运行 `uv run python scripts/run_baseline.py` 用原版 Starter Agent 和评测器复现三组会话。[全量结果](docs/baseline_m0.json)与官方公布的三项指标完全一致。
 
 | 数据集 | 会话数 | Hit Rate@10 | MRR | MTTC |
 | --- | ---: | ---: | ---: | ---: |
@@ -65,7 +80,7 @@ uv run pytest
 
 ## M1 检索与澄清消融
 
-完成快速开始后，运行 `uv run python scripts/eval_m1_retrieval.py` 复现[完整报告](docs/eval_m1_retrieval.json)。
+完成 M0 基线后，运行 `uv run python scripts/eval_m1_retrieval.py` 复现[完整报告](docs/eval_m1_retrieval.json)。
 四组均使用原版官方评测器和同一份划分。下表为 Hit Rate@10，后四列按公开全集的场景统计。
 
 | 配置 | full | dev | holdout | buying | browsing | intent_override | boundary |
@@ -115,4 +130,4 @@ E2 命中 179 / 200 场。E3 命中 175 场，MTTC 从 5.005 降至 4.570，但�
 | M1 | 已完成 | FTS5 检索、严格筛选、单项放宽与澄清策略消融 |
 | M2 | 已完成 | 多轮偏好更新、检索与澄清、隔离比价和调用追踪 |
 | M3 | 已完成 | 限时报价、漂移拦截、幂等下单与 B 轨 40 × 3 评测 |
-| M4 | 待开发 | Vue 3 界面联调与端到端验证 |
+| M4 | 已完成 | FastAPI + Vue 3 工作台、SSE 对话、人工确认、故障演练与调用追踪，43 项后端测试通过 |
