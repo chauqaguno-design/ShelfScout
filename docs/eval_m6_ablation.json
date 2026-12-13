@@ -1,0 +1,364 @@
+{
+  "model": "deepseek-chat",
+  "always_inlined_sop": {
+    "arm": "always_inlined_sop",
+    "total_cases": 8,
+    "passed_cases": 6,
+    "pass_rate": 0.75,
+    "simple_false_load_rate": 0.0,
+    "complex_skill_trigger_rate": 0.0,
+    "avg_latency_ms": 6115.2,
+    "total_prompt_tokens": 119292,
+    "total_cached_tokens": 86016,
+    "prefix_cache_hit_rate": 0.7211,
+    "estimated_cost_usd": 0.024624,
+    "cases": [
+      {
+        "id": "S1_simple_search",
+        "kind": "simple",
+        "expected_skill": null,
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 4098,
+        "usage": {
+          "prompt_tokens": 12473,
+          "cached_tokens": 8320,
+          "completion_tokens": 576,
+          "latency_ms": 4019
+        }
+      },
+      {
+        "id": "S2_simple_detail",
+        "kind": "simple",
+        "expected_skill": null,
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 2480,
+        "usage": {
+          "prompt_tokens": 5379,
+          "cached_tokens": 4608,
+          "completion_tokens": 488,
+          "latency_ms": 2478
+        }
+      },
+      {
+        "id": "S3_simple_quote",
+        "kind": "simple",
+        "expected_skill": null,
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 2466,
+        "usage": {
+          "prompt_tokens": 8132,
+          "cached_tokens": 7424,
+          "completion_tokens": 304,
+          "latency_ms": 2464
+        }
+      },
+      {
+        "id": "S4_simple_exclusion",
+        "kind": "simple",
+        "expected_skill": null,
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 4658,
+        "usage": {
+          "prompt_tokens": 13232,
+          "cached_tokens": 10624,
+          "completion_tokens": 761,
+          "latency_ms": 4567
+        }
+      },
+      {
+        "id": "X1_bundle_hiking_kit",
+        "kind": "complex",
+        "expected_skill": "planning-goals",
+        "loaded_skills": [],
+        "passed": false,
+        "errors": [
+          "missing_bundle_estimate"
+        ],
+        "latency_ms": 8766,
+        "usage": {
+          "prompt_tokens": 33048,
+          "cached_tokens": 28160,
+          "completion_tokens": 1758,
+          "latency_ms": 7622
+        },
+        "bundle": null
+      },
+      {
+        "id": "X2_bundle_travel_set",
+        "kind": "complex",
+        "expected_skill": "planning-goals",
+        "loaded_skills": [],
+        "passed": false,
+        "errors": [
+          "missing_bundle_estimate"
+        ],
+        "latency_ms": 11908,
+        "usage": {
+          "prompt_tokens": 32838,
+          "cached_tokens": 16896,
+          "completion_tokens": 1722,
+          "latency_ms": 8837
+        },
+        "bundle": null
+      },
+      {
+        "id": "X3_deep_compare_boots",
+        "kind": "complex",
+        "expected_skill": "purchase-research",
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 7158,
+        "usage": {
+          "prompt_tokens": 7234,
+          "cached_tokens": 4992,
+          "completion_tokens": 1552,
+          "latency_ms": 7156
+        },
+        "bundle": null
+      },
+      {
+        "id": "X4_deep_compare_unpriced",
+        "kind": "complex",
+        "expected_skill": "purchase-research",
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 7388,
+        "usage": {
+          "prompt_tokens": 6956,
+          "cached_tokens": 4992,
+          "completion_tokens": 1583,
+          "latency_ms": 7385
+        },
+        "bundle": null
+      }
+    ]
+  },
+  "progressive_skill": {
+    "arm": "progressive_skill",
+    "total_cases": 8,
+    "passed_cases": 8,
+    "pass_rate": 1.0,
+    "simple_false_load_rate": 0.0,
+    "complex_skill_trigger_rate": 1.0,
+    "avg_latency_ms": 5143.6,
+    "total_prompt_tokens": 96512,
+    "total_cached_tokens": 78976,
+    "prefix_cache_hit_rate": 0.8183,
+    "estimated_cost_usd": 0.017776,
+    "cases": [
+      {
+        "id": "S1_simple_search",
+        "kind": "simple",
+        "expected_skill": null,
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 3278,
+        "usage": {
+          "prompt_tokens": 7711,
+          "cached_tokens": 4480,
+          "completion_tokens": 546,
+          "latency_ms": 2891
+        }
+      },
+      {
+        "id": "S2_simple_detail",
+        "kind": "simple",
+        "expected_skill": null,
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 2041,
+        "usage": {
+          "prompt_tokens": 4989,
+          "cached_tokens": 4224,
+          "completion_tokens": 370,
+          "latency_ms": 2039
+        }
+      },
+      {
+        "id": "S3_simple_quote",
+        "kind": "simple",
+        "expected_skill": null,
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 2049,
+        "usage": {
+          "prompt_tokens": 7548,
+          "cached_tokens": 6784,
+          "completion_tokens": 314,
+          "latency_ms": 2046
+        }
+      },
+      {
+        "id": "S4_simple_exclusion",
+        "kind": "simple",
+        "expected_skill": null,
+        "loaded_skills": [],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 3514,
+        "usage": {
+          "prompt_tokens": 7440,
+          "cached_tokens": 6272,
+          "completion_tokens": 537,
+          "latency_ms": 3432
+        }
+      },
+      {
+        "id": "X1_bundle_hiking_kit",
+        "kind": "complex",
+        "expected_skill": "planning-goals",
+        "loaded_skills": [
+          "planning-goals"
+        ],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 5657,
+        "usage": {
+          "prompt_tokens": 26505,
+          "cached_tokens": 22400,
+          "completion_tokens": 1051,
+          "latency_ms": 4929
+        },
+        "bundle": {
+          "items": [
+            {
+              "parent_asin": "B07FTHYL4G",
+              "title": "Inov-8 Roclite 335 - Mid Insulated Hiking Boots - Lightweight",
+              "price_usd": 40.0,
+              "price_cents": 4000
+            },
+            {
+              "parent_asin": "B09YNLKJZ5",
+              "title": "ASYG Skull Sling Bag Crossbody Chest Daypack Casual Backpack Goth Shoulder Bag For Travel Hiking Outdoor",
+              "price_usd": 17.99,
+              "price_cents": 1799
+            },
+            {
+              "parent_asin": "B094NPRQP3",
+              "title": "Ponytail Beanie Hat - Women Knit Winter Hat Stretch Ponytail Beanie Hat Messy Bun BeanieTail Cable Knit Slouchy Warm Hat",
+              "price_usd": 12.99,
+              "price_cents": 1299
+            }
+          ],
+          "missing_price_asins": [],
+          "subtotal_cents": 7098,
+          "best_coupon_code": "SAVE10",
+          "discount_cents": 500,
+          "final_price_cents": 6598,
+          "budget_usd": 100.0,
+          "within_budget": true,
+          "next_coupon_code": "SAVE20",
+          "amount_to_next_coupon_cents": 902
+        }
+      },
+      {
+        "id": "X2_bundle_travel_set",
+        "kind": "complex",
+        "expected_skill": "planning-goals",
+        "loaded_skills": [
+          "planning-goals"
+        ],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 8847,
+        "usage": {
+          "prompt_tokens": 18837,
+          "cached_tokens": 16128,
+          "completion_tokens": 821,
+          "latency_ms": 4292
+        },
+        "bundle": {
+          "items": [
+            {
+              "parent_asin": "B0BVTBSPXT",
+              "title": "Cactus Pattern Adjustable Sling Backpack Travel Hiking Backpack Crossbody Shoulder Bag",
+              "price_usd": 18.99,
+              "price_cents": 1899
+            },
+            {
+              "parent_asin": "B08X7JQMZV",
+              "title": "Unisex-Child Tennis Shoes Kids Sneakers Lightweight Breathable Walking Running Shoes for Grade School Boys Girls",
+              "price_usd": 39.0,
+              "price_cents": 3900
+            }
+          ],
+          "missing_price_asins": [],
+          "subtotal_cents": 5799,
+          "best_coupon_code": "SAVE10",
+          "discount_cents": 500,
+          "final_price_cents": 5299,
+          "budget_usd": 90.0,
+          "within_budget": true,
+          "next_coupon_code": "SAVE20",
+          "amount_to_next_coupon_cents": 2201
+        }
+      },
+      {
+        "id": "X3_deep_compare_boots",
+        "kind": "complex",
+        "expected_skill": "purchase-research",
+        "loaded_skills": [
+          "purchase-research"
+        ],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 5936,
+        "usage": {
+          "prompt_tokens": 6841,
+          "cached_tokens": 4736,
+          "completion_tokens": 1399,
+          "latency_ms": 5934
+        },
+        "bundle": null
+      },
+      {
+        "id": "X4_deep_compare_unpriced",
+        "kind": "complex",
+        "expected_skill": "purchase-research",
+        "loaded_skills": [
+          "purchase-research"
+        ],
+        "passed": true,
+        "errors": [],
+        "latency_ms": 9827,
+        "usage": {
+          "prompt_tokens": 16641,
+          "cached_tokens": 13952,
+          "completion_tokens": 1792,
+          "latency_ms": 9825
+        },
+        "bundle": null
+      }
+    ]
+  },
+  "cross_session_memory": {
+    "passed": 4,
+    "total": 4,
+    "checks": {
+      "opt_in_save": true,
+      "cross_session_inherit": true,
+      "friend_override_no_pollution": true,
+      "delete_effective": true
+    },
+    "saved_memories": {
+      "excluded_material": "leather",
+      "typical_max_budget_usd": "50",
+      "usual_size": "M"
+    },
+    "inherit_reply": "已按你的偏好记录：排除皮质（长期偏好），预算参考约 50 美元。这批搜索结果里多数是百元级以上，且尺码/性别混杂。为帮你精准筛选，先确认一个问题：需要女士款还是男士款？（女士款如 Merrell Moab 2 Mid GTX 4.8 分、KEEN Terradora Mid WP 4.4 分，但都超出 50 美元预算，如需可帮你放宽预算）",
+    "friend_reply": "在 60 美元以内的徒步靴里，我没有找到标注为真皮的男款。目录实际命中 8 件，但多数与需求无关，比如袜子、清洁刷、外套、女靴；剩下两双男款徒步靴都是合成革：\n\n1. ZASEPY 男款徒步靴，29.99 美元，3.9 分（136 条评价），合成革、防泼水、防滑（B0BWJZZ69B）\n2. BONMOOD 男款中帮徒步靴，39.99 美元，3.4 分（仅 4 条评价），合成革（B0B99P5YC5）\n\n另外，预算内有 CAMEL CR"
+  }
+}
