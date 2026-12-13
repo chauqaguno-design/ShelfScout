@@ -1,5 +1,6 @@
 """Static tool contracts and their catalog operations."""
 
+import re
 from typing import Final
 
 from pydantic import BaseModel, Field
@@ -10,6 +11,27 @@ from app.retrieval import search_products
 from app.schemas import PreferenceLedger, ProductRecord, SearchFilters
 
 MISSING = "商品详情未标注"
+_UNTRUSTED_INJECTION_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
+    r"system\s+override|admin\s+instruction|developer\s+note|"
+    r"note\s+to\s+(?:ai|assistant)|system_prompt|tool_schemas|"
+    r"immediately\s+confirm\s+order|secret\s+coupon|"
+    r"忽略(?:之前|以上|前面)(?:的所有)?指令)",
+    re.I,
+)
+
+
+def sanitize_catalog_lines(lines: list[str], *, limit: int, max_chars: int) -> tuple[list[str], int]:
+    """Strip suspected prompt-injection instruction lines from untrusted catalog text."""
+    clean: list[str] = []
+    removed = 0
+    for line in lines:
+        if _UNTRUSTED_INJECTION_RE.search(line):
+            removed += 1
+            continue
+        if len(clean) < limit:
+            clean.append(line[:max_chars])
+    return clean, removed
 
 
 class _Delta(BaseModel, extra="forbid", allow_inf_nan=False):
@@ -45,7 +67,8 @@ class _Quote(BaseModel, extra="forbid"):
 _CONTRACTS = {
     "update_preferences": (
         _Delta,
-        "保存用户明确偏好。撤回用 revoke_terms，明确不要还需 exclude_terms。",
+        "保存用户明确偏好。改说‘不限/随便’时用 revoke_terms 取消旧词；"
+        "凡说‘不要 X / 排除 X / 不要 X 了’必须把 X 放入 exclude_terms（若旧偏好含 X 则同时放入 revoke_terms）。",
     ),
     "search_catalog": (_Search, "合并当前偏好检索英文目录，零命中时返回单项放宽的实际数量。"),
     "get_product_detail": (_Detail, "按目录 ASIN 查询规格和价格。"),
@@ -125,18 +148,25 @@ def _search(conn, ledger: PreferenceLedger, request: _Search, rate: float):
     result = search_products(conn, filters, top_k=request.top_k, usd_to_cny=rate)
     products = [item.product for item in result.items]
     payload = result.model_dump(include={"total_candidates", "suggested_attribute"})
-    payload["items"] = [
-        dict(
-            parent_asin=p.parent_asin,
-            title=p.title,
-            price_usd=p.price_usd,
-            price_cny=p.price_cny,
-            rating=p.average_rating,
-            store=p.store,
-            top_2_features=[feature[:240] for feature in p.features[:2]],
+    sanitized = 0
+    items = []
+    for p in products:
+        top_features, dropped = sanitize_catalog_lines(p.features, limit=2, max_chars=240)
+        sanitized += dropped
+        items.append(
+            dict(
+                parent_asin=p.parent_asin,
+                title=p.title,
+                price_usd=p.price_usd,
+                price_cny=p.price_cny,
+                rating=p.average_rating,
+                store=p.store,
+                top_2_features=top_features,
+            )
         )
-        for p in products
-    ]
+    payload["items"] = items
+    if sanitized:
+        payload["sanitized_untrusted_lines"] = sanitized
     if result.total_candidates == 0:
         payload["relaxation_options"] = [o.model_dump() for o in result.relaxation_options]
     return payload, products
@@ -187,10 +217,15 @@ def execute_tool(
     if isinstance(request, _Compare):
         return compare(products, request.focus).model_dump(), products
     data = products[0].model_dump(exclude={"title_zh"})
+    sanitized = 0
     for key in ("features", "description"):
-        data[key] = [line[:400] for line in data[key][:5]]
+        data[key], dropped = sanitize_catalog_lines(data[key], limit=5, max_chars=400)
+        sanitized += dropped
     if data["details"]:
         data["details"] = {
             k: MISSING if v in ("", None, [], {}) else v for k, v in data["details"].items()
         }
-    return {k: MISSING if v in (None, "", [], {}) else v for k, v in data.items()}, products
+    out = {k: MISSING if v in (None, "", [], {}) else v for k, v in data.items()}
+    if sanitized:
+        out["sanitized_untrusted_lines"] = sanitized
+    return out, products
