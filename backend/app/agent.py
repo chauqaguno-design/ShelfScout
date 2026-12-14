@@ -282,8 +282,11 @@ class ShoppingLeadAgent:
         max_steps: int = 6,
         usd_to_cny: float = 7.25,
         category_skus: bool = False,
+        retriever=None,
+        reranker=None,
     ):
         self.conn = conn
+        self.retriever, self.reranker = retriever, reranker
         init_db(self.conn)
         seed_default_coupons(self.conn)
         self.llm = llm
@@ -437,6 +440,8 @@ class ShoppingLeadAgent:
                         args,
                         ledger,
                         compare=compare,
+                        retriever=self.retriever,
+                        reranker=self.reranker,
                         loaded_skills=loaded,
                         session_id=session_id,
                         usd_to_cny=rate,

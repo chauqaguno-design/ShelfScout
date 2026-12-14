@@ -50,6 +50,10 @@ class ScoredProduct(BaseModel):
     product: ProductRecord
     score: float
     matched_via: str
+    fts_and_rank: int | None = None
+    fts_or_rank: int | None = None
+    dense_rank: int | None = None
+    rerank_score: float | None = None
 
 
 class RelaxationOption(BaseModel):
@@ -67,8 +71,15 @@ class AttributeSpread(BaseModel):
     score: float
 
 
-class SearchResponse(BaseModel):
-    total_candidates: int
+class RetrievalMetrics(BaseModel):
+    eligible_count: int = 0
+    total_candidates: int = 0
+    retrieval_mode: str = "fts_only"
+    degraded_reason: str | None = None
+    stage_ms: dict[str, float] = Field(default_factory=dict)
+
+
+class SearchResponse(RetrievalMetrics):
     items: list[ScoredProduct]
     relaxation_options: list[RelaxationOption] = Field(default_factory=list)
     suggested_attribute: str | None = None
@@ -127,7 +138,7 @@ class LLMUsage(BaseModel):
     latency_ms: int = 0
 
 
-class TraceStep(BaseModel):
+class TraceStep(RetrievalMetrics):
     step: int
     kind: Literal["precheck", "llm_turn", "tool_call", "subagent_compare", "guard"]
     name: str

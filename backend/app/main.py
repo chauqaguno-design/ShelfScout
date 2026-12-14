@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent import ShoppingLeadAgent
+from app.dense import DenseCatalogIndex, OnnxCrossEncoder, OnnxEmbedder
 from app.cache import CacheStore, InMemoryCache, RedisCache, build_cache
 from app.checkout import (
     SimulatedPostCommitTimeout, confirm_order, ensure_skus_for_product, list_active_coupons,
@@ -180,6 +181,8 @@ def create_app(
     cache: CacheStore | None = None,
     usd_to_cny: float | None = None,
     category_skus: bool = False,
+    retriever=None,
+    reranker=None,
 ) -> FastAPI:
     path = (db_path or settings.database_path).resolve()
     rate = settings.usd_to_cny_rate if usd_to_cny is None else usd_to_cny
@@ -190,6 +193,11 @@ def create_app(
     with closing(connect_db(path)) as conn:
         init_db(conn)
         seed_default_coupons(conn)
+        if retriever is None and settings.enable_dense_retrieval:
+            retriever = DenseCatalogIndex(settings.dense_index_dir,
+                                          OnnxEmbedder(settings.embedding_model_dir)).load(conn)
+        if reranker is None and settings.enable_reranker:
+            reranker = OnnxCrossEncoder(settings.reranker_model_dir)
     if cache is None:
         try:
             cache = build_cache(settings.redis_url)
@@ -235,7 +243,9 @@ def create_app(
         def run():
             with session_lock(req.session_id), closing(connect_db(path)) as conn:
                 agent = ShoppingLeadAgent(
-                    conn, make_llm(), cache=cache, usd_to_cny=rate, category_skus=category_skus
+                    conn, make_llm(), cache=cache, usd_to_cny=rate, category_skus=category_skus,
+                    retriever=retriever,
+                    reranker=reranker,
                 )
                 result = agent.run_turn(req.session_id, req.message, on_event=enqueue)
                 quote = result.pending_quote

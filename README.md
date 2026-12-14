@@ -5,6 +5,26 @@
 技术栈为 Python 3.12、FastAPI、DeepSeek、SQLite（WAL / FTS5）、可选 Redis 和 Vue 3。
 M6 在原有受控交易闭环上进一步对齐 Anthropic `commerce-agents` 架构思路：引入按需加载的 `SKILL.md`（`planning-goals` 多商品凑单规划 + `purchase-research` 深度研究）、确定性整数分组合试算 `estimate_bundle`、Append-Only 冻结快照上下文与高水位应急折叠、轻量本地 SQLite 长期记忆（单用户本机演示模式，多用户部署需自行增加认证、隔离与并发控制）、Cache-Aside 批量懒加载中文标题翻译（落库 `title_translations`，实测 10 件冷译 1.65s / $0.00043、热缓存命中 0.07ms / 0 次模型调用，详情抽屉保留 Amazon 英文原名）、共享商品证据抽屉 `ProductDrawer`、每轮快捷追问 Chips 及报价漂移新旧差价恢复。
 
+## M8B 本地混合检索
+
+基础安装可直接使用 FTS5。启用本地向量检索时，先准备商品库和两个模型目录。默认路径在当前用户主目录下，可通过 `.env` 覆盖。
+
+|设置|默认值|所需文件|
+|---|---|---|
+|`EMBEDDING_MODEL_DIR`|`.cache/chroma/onnx_models/all-MiniLM-L6-v2/onnx`|`model.onnx`、`tokenizer.json`|
+|`RERANKER_MODEL_DIR`|`.cache/shelfscout/models/ms-marco-MiniLM-L-6-v2`|`tokenizer.json`、`onnx/model_quantized.onnx`，缺少量化文件时用 `onnx/model.onnx`|
+|`DENSE_INDEX_DIR`|仓库内的 `data/index`|由构建脚本生成，Git 忽略|
+
+```powershell
+uv sync --extra retrieval
+uv run --extra retrieval python scripts/build_dense_index.py
+uv run --extra retrieval uvicorn app.main:app --app-dir backend --port 8000
+```
+
+默认 `ENABLE_DENSE_RETRIEVAL=true`、`ENABLE_RERANKER=false`。服务启动时核对商品快照和模型指纹。更新商品库或替换编码模型后，重建索引并重启服务。索引、编码器或可选依赖缺失时，检索回退到 FTS5。只有精排不可用时保留两级融合。检查搜索 trace 的 `retrieval_mode`、`degraded_reason` 和 `stage_ms` 可定位降级与耗时。
+
+本机 50,000 件商品按 v1 模板、CPU 12 线程、batch 64 构建 float32 索引，实测总耗时 133.749 秒，三个文件合计 77,500,573 字节。运行 `uv run --extra retrieval python scripts/eval_retrieval_ablation.py` 可复跑[冻结消融](docs/eval_retrieval_ablation_report.md)。建索引和评测均不调用外部模型服务。
+
 ## 快速开始
 
 准备 uv、Python 3.12、Node.js 22 和 npm。首次运行在仓库根目录导入商品。已有完整目录可跳过下载。

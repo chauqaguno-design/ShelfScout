@@ -5,8 +5,20 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterator
+from time import perf_counter
+from typing import Literal
 
-from app.constraints import normalize, record_rejection, validate_candidate
+import numpy as np
+from app.constraints import (
+    Verdict,
+    category_words,
+    checks_accessories,
+    is_accessory,
+    normalize,
+    record_rejection,
+    validate_candidate,
+)
+from app.dense import DenseCatalogIndex, OnnxCrossEncoder, product_doc
 from app.db import row_to_product
 from app.schemas import (
     AttributeSpread,
@@ -47,14 +59,23 @@ def _conditions(filters: SearchFilters) -> tuple[str, list]:
         if value is not None:
             clauses.append(comparison)
             params.append(value)
-    if filters.brand:
-        columns = ("p.store", "p.title", "p.details_json")
-        clauses.append("(" + " OR ".join(f"instr(casefold({c}), ?)" for c in columns) + ")")
-        params.extend([filters.brand.casefold()] * len(columns))
+    for word in sorted(category_words(filters.category or "")):
+        if word.isascii() and word.isalpha() and "grey" not in word and "hiking" not in word:
+            alternatives = {"hat": ["hat", "cap"], "bag": ["bag", "backpack"]}.get(word, [word])
+            clauses.append(
+                "("
+                + " OR ".join(
+                    "(instr(lower(p.title), ?) OR instr(lower(p.categories_json), ?))"
+                    for _ in alternatives
+                )
+                + ")"
+            )
+            for term in alternatives:
+                params.extend([term, term])
     # A cheap positive prefilter only. Negations, word boundaries and categories
     # require the same evidence check for ordinary results and relaxation counts.
     for term in (filters.material, filters.color, *filters.must_include):
-        if term and term.strip():
+        if term and normalize(term):
             word = normalize(term).split()[-1]
             if word != "grey":
                 clauses.append("(p.raw_text = '' OR instr(casefold(p.raw_text), ?) > 0)")
@@ -62,59 +83,94 @@ def _conditions(filters: SearchFilters) -> tuple[str, list]:
     return " AND ".join(clauses), params
 
 
-def _rank(
-    conn: sqlite3.Connection, filters: SearchFilters, dense: list[str] | None = None
-) -> tuple[list[tuple[str, float]], set[str]]:
+def _eligible(conn, filters, rejected):
+    """None denotes the entire catalog. An empty set always means no results."""
     where, params = _conditions(filters)
-    if where:
-        conn.create_function("casefold", 1, str.casefold, deterministic=True)
-    tokens = _tokens(filters.query)
-    strict, broad, semantic = [], [], []
-
-    def lexical(joiner: str) -> list[str]:
-        sql = "SELECT products_fts.parent_asin FROM products_fts"
-        if where:
-            sql += " JOIN products p USING(parent_asin)"
-        sql += " WHERE products_fts MATCH ?"
-        if where:
-            sql += " AND " + where
-        sql += f" ORDER BY {_BM25}, products_fts.rowid"
-        return [r[0] for r in conn.execute(sql, [joiner.join(tokens), *params])]
-
-    if len(tokens) > 1:
-        strict = lexical(" AND ")
-    if tokens:
-        broad = lexical(" OR ")
-    elif not dense:
-        # With no ranking signal, use stable catalog order.
-        sql = "SELECT parent_asin FROM products p WHERE " + (where or "1")
-        broad = [r[0] for r in conn.execute(sql + " ORDER BY parent_asin", params)]
-    if dense:
-        sql = "SELECT parent_asin FROM json_each(?) d JOIN products p ON p.parent_asin = d.value"
-        sql += " WHERE " + (where or "1") + " ORDER BY d.key"
-        semantic = [r[0] for r in conn.execute(sql, [json.dumps(dense), *params])]
-    # Fuse before truncation so both candidate counts and reciprocal ranks are exact.
-    return rrf_fuse([strict, broad, semantic]), set(strict)
-
-
-def _eligible(conn, filters, ranked, rejected):
-    if not any((filters.query, filters.category, filters.color, filters.material,
-                filters.brand, filters.must_include, filters.must_exclude)):
-        return ranked  # Numeric limits and missing values are handled by SQL.
-    accepted = set()
+    evidence = any(
+        (
+            filters.category,
+            filters.color,
+            filters.material,
+            filters.brand,
+            filters.must_include,
+            filters.must_exclude,
+        )
+    )
+    accessory_only = not evidence and checks_accessories(filters.query)
+    if not where and not evidence and not accessory_only:
+        return None, conn.execute("SELECT count(*) FROM products").fetchone()[0]
+    conn.create_function("casefold", 1, str.casefold, deterministic=True)
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
-    for row in cursor.execute(
-        "SELECT * FROM products WHERE parent_asin IN (SELECT value FROM json_each(?))",
-        (json.dumps([asin for asin, _ in ranked]),),
-    ):
-        product = row_to_product(row)
-        verdict = validate_candidate(product, filters)
-        if verdict.status == "PASS":
-            accepted.add(product.parent_asin)
-        elif rejected is not None:
-            record_rejection(rejected, product.parent_asin, verdict)
-    return [pair for pair in ranked if pair[0] in accepted]
+    columns = "*" if evidence else "parent_asin"
+    if accessory_only:
+        columns = "parent_asin,title,categories_json"
+    rows = cursor.execute(f"SELECT {columns} FROM products p WHERE " + (where or "1"), params)
+    # Keep the small rejection trace focused on the current query.
+    terms = re.findall(r"\w+", normalize(filters.query))
+    accepted = set()
+    for row in rows:
+        if accessory_only:
+            if is_accessory(row["title"], json.loads(row["categories_json"])):
+                if rejected is not None and any(t in normalize(row["title"]) for t in terms):
+                    record_rejection(rejected, row[0], Verdict("FAIL", ["category"]))
+                continue
+        elif evidence:
+            verdict = validate_candidate(row_to_product(row), filters)
+            if verdict.status != "PASS":
+                if rejected is not None and (
+                    not terms or any(word in normalize(row["title"]) for word in terms)
+                ):
+                    record_rejection(rejected, row[0], verdict)
+                continue
+        accepted.add(row[0])
+    return accepted, len(accepted)
+
+
+def _lexical(conn, tokens, eligible, *, or_only=False, limit=100):
+    def ranked(joiner):
+        sql = "SELECT parent_asin FROM products_fts WHERE products_fts MATCH ?"
+        params = [joiner.join(tokens)]
+        if eligible is not None:
+            sql += " AND parent_asin IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(list(eligible)))
+        sql += f" ORDER BY {_BM25}, products_fts.rowid LIMIT ?"
+        return [r[0] for r in conn.execute(sql, [*params, -1 if limit is None else limit])]
+
+    if not tokens:
+        if eligible is not None:
+            return [], sorted(eligible)[:limit]
+        return [], [
+            r[0]
+            for r in conn.execute(
+                "SELECT parent_asin FROM products ORDER BY parent_asin LIMIT ?",
+                (-1 if limit is None else limit,),
+            )
+        ]
+    return (ranked(" AND ") if len(tokens) > 1 and not or_only else []), ranked(" OR ")
+
+
+def fuse(strict, broad, dense, fusion_mode="two_stage"):
+    lexical = rrf_fuse([strict, broad])
+    if not dense:
+        return lexical
+    if fusion_mode == "three_way_flat":
+        return rrf_fuse([strict, broad, dense])
+    if fusion_mode != "two_stage":
+        raise ValueError("unknown fusion mode")
+    return rrf_fuse([[a for a, _ in lexical], dense])
+
+
+def _products(conn, ids, rate):
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute(
+        """SELECT p.*, t.title_zh FROM products p
+           LEFT JOIN title_translations t USING(parent_asin)
+           WHERE p.parent_asin IN (SELECT value FROM json_each(?))""",
+        (json.dumps(ids),),
+    )
+    return {row["parent_asin"]: row_to_product(row, rate) for row in rows}
 
 
 def search_products(
@@ -125,34 +181,114 @@ def search_products(
     usd_to_cny: float = 7.25,
     dense_ranks: list[str] | None = None,
     rejected: list | None = None,
+    retriever: DenseCatalogIndex | None = None,
+    reranker: OnnxCrossEncoder | None = None,
+    fusion_mode: str = "two_stage",
+    channels: Literal["hybrid", "bm25", "lexical", "dense"] = "hybrid",
 ) -> SearchResponse:
-    ranked, strict = _rank(conn, filters, dense_ranks)
-    ranked = _eligible(conn, filters, ranked, rejected)
-    top = ranked[: max(0, top_k)]
-    cursor = conn.cursor()
-    cursor.row_factory = sqlite3.Row
-    rows = cursor.execute(
-        """SELECT p.*, t.title_zh FROM products p
-           LEFT JOIN title_translations t USING(parent_asin)
-           WHERE p.parent_asin IN (SELECT value FROM json_each(?))""",
-        (json.dumps([asin for asin, _ in top]),),
-    )
-    products = {row["parent_asin"]: row_to_product(row, usd_to_cny) for row in rows}
-    has_query = bool(_tokens(filters.query))
+    times = dict.fromkeys(("filter_ms", "fts_ms", "embed_ms", "dense_ms", "rerank_ms"), 0.0)
+    start = perf_counter()
+    eligible, count = _eligible(conn, filters, rejected)
+    times["filter_ms"] = (perf_counter() - start) * 1000
+    tokens = _tokens(filters.query)
+    strict, broad, semantic = [], [], []
+    mode = "fts_only"
+    reason = None
+    if count and tokens and channels in ("hybrid", "dense"):
+        if dense_ranks is not None:
+            if eligible is None:
+                eligible = set(_products(conn, dense_ranks, usd_to_cny))
+            semantic = [a for a in dict.fromkeys(dense_ranks) if a in eligible][:100]
+        elif retriever is None:
+            reason = "dense_disabled_or_unconfigured"
+        elif retriever.degraded_reason:
+            reason = retriever.degraded_reason
+        else:
+            stage = "embed_ms"
+            start = perf_counter()
+            try:
+                vector = retriever.embedder.encode([filters.query])[0]
+                if not np.isfinite(vector).all():
+                    raise ValueError("non-finite query vector")
+                times[stage] = (perf_counter() - start) * 1000
+                start = perf_counter()
+                stage = "dense_ms"
+                ids = retriever.search(vector, eligible)
+                semantic = [a for a in ids if eligible is None or a in eligible][:100]
+                if not semantic:
+                    reason = "empty_dense_result"
+            except Exception as exc:
+                reason = f"{stage}: {type(exc).__name__}: {exc}"
+            times[stage] = (perf_counter() - start) * 1000
+    if count and (channels != "dense" or not semantic):
+        start = perf_counter()
+        strict, broad = _lexical(conn, tokens, eligible, or_only=channels == "bm25")
+        times["fts_ms"] = (perf_counter() - start) * 1000
+    ranked = fuse(strict, broad, semantic, fusion_mode)
+    if semantic:
+        mode = "dense_only" if channels == "dense" else "hybrid_rrf"
+    rerank = reranker is not None and mode == "hybrid_rrf"
+    top_k = max(0, top_k)
+    pool = ranked[: max(top_k, 20 if rerank else 0)]
+    products = _products(conn, [a for a, _ in pool], usd_to_cny)
+    pool = [
+        (a, s)
+        for a, s in pool
+        if a in products and validate_candidate(products[a], filters).status == "PASS"
+    ]
+    scores = {}
+    if rerank and pool:
+        start = perf_counter()
+        head = pool[:20]
+        docs = [
+            product_doc(p.title, p.categories, p.store, p.features, p.details)
+            for p in (products[a] for a, _ in head)
+        ]
+        try:
+            logits = np.asarray(reranker.score(filters.query, docs), dtype=float)
+            if logits.shape != (len(head),) or not np.isfinite(logits).all():
+                raise ValueError("invalid reranker output")
+            scores = {a: float(v) for (a, _), v in zip(head, logits)}
+            pool[:20] = sorted(head, key=lambda pair: -scores[pair[0]])
+            mode = "hybrid_rerank"
+        except Exception as exc:
+            reason = f"rerank: {type(exc).__name__}: {exc}"
+        times["rerank_ms"] = (perf_counter() - start) * 1000
+
+    ranks = [{a: i for i, a in enumerate(ids, 1)} for ids in (strict, broad, semantic)]
     items = []
-    for asin, score in top:
-        via = "fts_strict" if asin in strict else "fts_or"
-        if dense_ranks:
-            via = "rrf_hybrid"
-        elif not has_query:
+    for asin, score in pool[:top_k]:
+        via = "fts_strict" if asin in ranks[0] else "fts_or"
+        if asin in ranks[2]:
+            via = "dense" if channels == "dense" else "rrf_hybrid"
+        elif not tokens:
             via = "filters"
-        items.append(ScoredProduct(product=products[asin], score=score, matched_via=via))
+        items.append(
+            ScoredProduct(
+                product=products[asin],
+                score=score,
+                matched_via=via,
+                fts_and_rank=ranks[0].get(asin),
+                fts_or_rank=ranks[1].get(asin),
+                dense_rank=ranks[2].get(asin),
+                rerank_score=scores.get(asin),
+            )
+        )
 
     spreads = analyze_candidate_spread([item.product for item in items])
+    options = []
+    if not ranked:
+        start = perf_counter()
+        options = relax_constraints(conn, filters)
+        times["relax_ms"] = (perf_counter() - start) * 1000
     return SearchResponse(
         total_candidates=len(ranked),
+        eligible_count=count,
+        retrieval_mode=mode,
+        degraded_reason=reason,
+        stage_ms=times,
         items=items,
-        relaxation_options=[] if ranked else relax_constraints(conn, filters),
+        relaxation_options=options,
         suggested_attribute=spreads[0].attribute if spreads and spreads[0].score else None,
         attribute_spreads=spreads,
     )
@@ -181,8 +317,10 @@ def relax_constraints(
     options = []
     for field, description, value in _alternatives(filters):
         relaxed = filters.model_copy(update={field: value})
-        ranked, _ = _rank(conn, relaxed)
-        ranked = _eligible(conn, relaxed, ranked, None)
+        eligible, count = _eligible(conn, relaxed, None)
+        if not count:
+            continue
+        ranked = rrf_fuse(_lexical(conn, _tokens(relaxed.query), eligible, limit=None))
         if ranked:
             options.append(
                 RelaxationOption(

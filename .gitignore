@@ -13,7 +13,12 @@ build/
 .env.local
 
 # Downloaded datasets, SQLite databases, vector caches & eval dumps
-data/
+data/*
+data/index/
+!data/eval/
+data/eval/*
+!data/eval/retrieval_benchmark.json
+!data/eval/retrieval_qrels.json
 *.db
 *.db-shm
 *.db-wal

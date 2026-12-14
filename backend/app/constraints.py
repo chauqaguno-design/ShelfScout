@@ -54,18 +54,27 @@ def _evidence(text: str, term: str) -> str:
     return "PASS" if _contains(text, term) else "UNKNOWN"
 
 
+def checks_accessories(request: str) -> bool:
+    request = normalize(request)
+    return bool(_TYPES.search(request) and not _ACCESSORY.search(request))
+
+
+def is_accessory(title: str, categories: list[str]) -> bool:
+    head = re.split(r"[,;|]|\b(?:for|with|fits)\b", normalize(title), 1)[0]
+    return bool(_ACCESSORY.search(normalize(" ".join(categories))) or _ACCESSORY.search(head))
+
+
 def _category(product: ProductRecord, filters: SearchFilters) -> str:
     required = normalize(filters.category or "")
     request = required or normalize(" ".join([filters.query, *filters.must_include]))
     if not request:
         return "PASS"
-    head = re.split(r"[,;|]|\b(?:for|with|fits)\b", normalize(product.title), 1)[0]
-    path = normalize(" ".join(product.categories))
-    if _TYPES.search(request) and not _ACCESSORY.search(request):
-        if _ACCESSORY.search(path) or _ACCESSORY.search(head):
-            return "FAIL"
+    if checks_accessories(request) and is_accessory(product.title, product.categories):
+        return "FAIL"
     if not required:
         return "PASS"
+    head = re.split(r"[,;|]|\b(?:for|with|fits)\b", normalize(product.title), 1)[0]
+    path = normalize(" ".join(product.categories))
     wanted = category_words(required)
     actual = category_words(head + " " + path)
     if "hat" in wanted and "cap" in actual:

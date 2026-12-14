@@ -189,7 +189,7 @@ def _apply_delta(ledger, request, turn, standalone):
     return ledger.model_dump(exclude_none=True), []
 
 
-def _search(conn, ledger, request, rate, turn, event):
+def _search(conn, ledger, request, rate, turn, event, retriever, reranker):
     effective, applied, overridden = turn.resolve(ledger)
     effective = item_preferences(effective, request)
     if conflict := search_conflict(effective, request):
@@ -202,8 +202,13 @@ def _search(conn, ledger, request, rate, turn, event):
         result, event.rejected = turn.searches[key]
     else:
         result = search_products(conn, filters, top_k=request.top_k, usd_to_cny=rate,
-                                 rejected=event.rejected)
+                                 rejected=event.rejected, retriever=retriever, reranker=reranker)
         turn.searches[key] = result, event.rejected
+    event.eligible_count = result.eligible_count
+    event.total_candidates = result.total_candidates
+    event.retrieval_mode = result.retrieval_mode
+    event.degraded_reason = result.degraded_reason
+    event.stage_ms = {} if event.cache_hit else result.stage_ms
     products = [item.product for item in result.items]
     payload = result.model_dump(include={"total_candidates", "suggested_attribute"})
     sanitized = 0
@@ -283,6 +288,8 @@ def execute_tool(
     category_skus: bool = False,
     turn: TurnConstraints | None = None,
     event: TraceStep | None = None,
+    retriever=None,
+    reranker=None,
 ) -> tuple[dict, list[ProductRecord]]:
     if name not in _CONTRACTS:
         return {"error": f"Unknown tool: {name}"}, []
@@ -303,7 +310,7 @@ def execute_tool(
         return _apply_delta(ledger, request, turn, standalone)
     if isinstance(request, _Search):
         return _search(conn, ledger, request, usd_to_cny, turn,
-                       event or TraceStep(step=0, kind="tool_call", name=name))
+                       event or TraceStep(step=0, kind="tool_call", name=name), retriever, reranker)
     if name == "list_skus_and_coupons":
         try:
             skus = ensure_skus_for_product(conn, request.parent_asin, category_aware=category_skus)

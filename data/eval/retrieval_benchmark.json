@@ -1,0 +1,1330 @@
+[
+  {
+    "id": "Q001",
+    "split": "dev",
+    "bucket": "explicit_lexical",
+    "query": "pocket squares",
+    "target": "suit pocket square",
+    "filters": {}
+  },
+  {
+    "id": "Q002",
+    "split": "dev",
+    "bucket": "explicit_lexical",
+    "query": "nursing scrubs sets",
+    "target": "medical scrub shirt and pants set",
+    "filters": {}
+  },
+  {
+    "id": "Q003",
+    "split": "dev",
+    "bucket": "explicit_lexical",
+    "query": "cat pendant necklace",
+    "target": "necklace with cat motif",
+    "filters": {}
+  },
+  {
+    "id": "Q004",
+    "split": "dev",
+    "bucket": "explicit_lexical",
+    "query": "kids rain poncho",
+    "target": "rain poncho sized for children",
+    "filters": {}
+  },
+  {
+    "id": "Q005",
+    "split": "dev",
+    "bucket": "explicit_lexical",
+    "query": "striped polo shirts",
+    "target": "striped polo",
+    "filters": {}
+  },
+  {
+    "id": "Q006",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "bow ties",
+    "target": "bow tie",
+    "filters": {}
+  },
+  {
+    "id": "Q007",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "diamond engagement rings",
+    "target": "engagement ring with diamond or explicitly simulated diamond",
+    "filters": {}
+  },
+  {
+    "id": "Q008",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "flannel pajama sets",
+    "target": "matching flannel sleep separates",
+    "filters": {}
+  },
+  {
+    "id": "Q009",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "mens cargo pants",
+    "target": "men's cargo trousers",
+    "filters": {}
+  },
+  {
+    "id": "Q010",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "ballet flats",
+    "target": "flat ballet style footwear",
+    "filters": {}
+  },
+  {
+    "id": "Q011",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "silver anklets",
+    "target": "silver colored ankle chain",
+    "filters": {}
+  },
+  {
+    "id": "Q012",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "rolling suitcases",
+    "target": "wheeled suitcase",
+    "filters": {}
+  },
+  {
+    "id": "Q013",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "zip up hoodies",
+    "target": "zip front hooded sweatshirt",
+    "filters": {}
+  },
+  {
+    "id": "Q014",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "womens denim overalls",
+    "target": "women's denim bib overalls",
+    "filters": {}
+  },
+  {
+    "id": "Q015",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "soccer cleats",
+    "target": "football cleated footwear for soccer",
+    "filters": {}
+  },
+  {
+    "id": "Q016",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "pearl choker necklace",
+    "target": "close fitting pearl necklace",
+    "filters": {}
+  },
+  {
+    "id": "Q017",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "bridal veils",
+    "target": "bridal hair veil",
+    "filters": {}
+  },
+  {
+    "id": "Q018",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "womens penny loafers",
+    "target": "women's penny loafer",
+    "filters": {}
+  },
+  {
+    "id": "Q019",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "hawaiian shirts",
+    "target": "Hawaiian or aloha shirt",
+    "filters": {}
+  },
+  {
+    "id": "Q020",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "cufflinks",
+    "target": "shirt cuff links",
+    "filters": {}
+  },
+  {
+    "id": "Q021",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "dinosaur pajamas",
+    "target": "sleepwear with dinosaur motif",
+    "filters": {}
+  },
+  {
+    "id": "Q022",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "wedge sandals",
+    "target": "open sandal with wedge heel",
+    "filters": {}
+  },
+  {
+    "id": "Q023",
+    "split": "test",
+    "bucket": "explicit_lexical",
+    "query": "mens suspenders",
+    "target": "men's trouser suspenders",
+    "filters": {}
+  },
+  {
+    "id": "Q024",
+    "split": "dev",
+    "bucket": "synonym_paraphrase",
+    "query": "swimming costume for a little girl",
+    "target": "girls one piece swimsuit",
+    "filters": {}
+  },
+  {
+    "id": "Q025",
+    "split": "dev",
+    "bucket": "synonym_paraphrase",
+    "query": "fingerless hand warmers",
+    "target": "fingerless mitts",
+    "filters": {}
+  },
+  {
+    "id": "Q026",
+    "split": "dev",
+    "bucket": "synonym_paraphrase",
+    "query": "gym holdall",
+    "target": "sports duffel",
+    "filters": {}
+  },
+  {
+    "id": "Q027",
+    "split": "dev",
+    "bucket": "synonym_paraphrase",
+    "query": "bobble for tying a ponytail",
+    "target": "elastic hair tie",
+    "filters": {}
+  },
+  {
+    "id": "Q028",
+    "split": "dev",
+    "bucket": "synonym_paraphrase",
+    "query": "footie pajamas for infants",
+    "target": "baby footed sleepwear",
+    "filters": {}
+  },
+  {
+    "id": "Q029",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "denim trousers with tears",
+    "target": "ripped jeans",
+    "filters": {}
+  },
+  {
+    "id": "Q030",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "dressing gown",
+    "target": "bath or lounge robe",
+    "filters": {}
+  },
+  {
+    "id": "Q031",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "brolly for a downpour",
+    "target": "rain umbrella",
+    "filters": {}
+  },
+  {
+    "id": "Q032",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "womens dungarees",
+    "target": "women's bib overalls",
+    "filters": {}
+  },
+  {
+    "id": "Q033",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "open front knitwear",
+    "target": "open cardigan",
+    "filters": {}
+  },
+  {
+    "id": "Q034",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "thongs for my feet",
+    "target": "flip flop sandals",
+    "filters": {}
+  },
+  {
+    "id": "Q035",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "cummerbund for a dinner suit",
+    "target": "tuxedo cummerbund",
+    "filters": {}
+  },
+  {
+    "id": "Q036",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "carryon trolley",
+    "target": "wheeled cabin luggage",
+    "filters": {}
+  },
+  {
+    "id": "Q037",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "gents formal lace ups",
+    "target": "men's lace up dress footwear",
+    "filters": {}
+  },
+  {
+    "id": "Q038",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "swimming trunks for the beach",
+    "target": "men's recreational board shorts or swim trunks",
+    "filters": {}
+  },
+  {
+    "id": "Q039",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "plimsolls made from canvas",
+    "target": "casual flat canvas sneakers",
+    "filters": {}
+  },
+  {
+    "id": "Q040",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "a locket to hold a photograph",
+    "target": "openable picture pendant",
+    "filters": {}
+  },
+  {
+    "id": "Q041",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "tracksuit bottoms",
+    "target": "sweatpants or track pants",
+    "filters": {}
+  },
+  {
+    "id": "Q042",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "one piece playsuit for women",
+    "target": "women's shorts romper",
+    "filters": {}
+  },
+  {
+    "id": "Q043",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "neckwear for a business suit",
+    "target": "long dress necktie",
+    "filters": {}
+  },
+  {
+    "id": "Q044",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "ladies court shoes",
+    "target": "women's classic pumps",
+    "filters": {}
+  },
+  {
+    "id": "Q045",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "silicone band for my wedding finger",
+    "target": "silicone wedding ring",
+    "filters": {}
+  },
+  {
+    "id": "Q046",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "money pouch for loose change",
+    "target": "coin purse",
+    "filters": {}
+  },
+  {
+    "id": "Q047",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "purse worn diagonally across the torso",
+    "target": "crossbody handbag",
+    "filters": {}
+  },
+  {
+    "id": "Q048",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "a hairpiece to cover my entire head",
+    "target": "wig",
+    "filters": {}
+  },
+  {
+    "id": "Q049",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "slacks for the office",
+    "target": "dress trousers",
+    "filters": {}
+  },
+  {
+    "id": "Q050",
+    "split": "test",
+    "bucket": "synonym_paraphrase",
+    "query": "nightie",
+    "target": "nightgown",
+    "filters": {}
+  },
+  {
+    "id": "Q051",
+    "split": "dev",
+    "bucket": "usage_scenario",
+    "query": "keep my collars from curling up",
+    "target": "collar stays",
+    "filters": {}
+  },
+  {
+    "id": "Q052",
+    "split": "dev",
+    "bucket": "usage_scenario",
+    "query": "something to lock my suitcase at the airport",
+    "target": "travel lock",
+    "filters": {}
+  },
+  {
+    "id": "Q053",
+    "split": "dev",
+    "bucket": "usage_scenario",
+    "query": "something to wear under a graduation gown around my neck",
+    "target": "graduation stole",
+    "filters": {}
+  },
+  {
+    "id": "Q054",
+    "split": "dev",
+    "bucket": "usage_scenario",
+    "query": "I need my keys to hang from my neck",
+    "target": "key lanyard",
+    "filters": {}
+  },
+  {
+    "id": "Q055",
+    "split": "dev",
+    "bucket": "usage_scenario",
+    "query": "a place to stash makeup when travelling",
+    "target": "cosmetic travel pouch",
+    "filters": {}
+  },
+  {
+    "id": "Q056",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "help me spot my suitcase on the airport carousel",
+    "target": "distinctive luggage tag or identifying strap",
+    "filters": {}
+  },
+  {
+    "id": "Q057",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "keep my tie from swinging into lunch",
+    "target": "necktie clip or bar",
+    "filters": {}
+  },
+  {
+    "id": "Q058",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "something warm over my ears on the ski lift",
+    "target": "earmuffs or thermal ear band",
+    "filters": {}
+  },
+  {
+    "id": "Q059",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "I need shoulder straps to stop my trousers sliding down",
+    "target": "trouser suspenders",
+    "filters": {}
+  },
+  {
+    "id": "Q060",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "keep water out of my eyes doing laps",
+    "target": "swimming goggles",
+    "filters": {}
+  },
+  {
+    "id": "Q061",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "stop blisters when I go running",
+    "target": "anti blister running socks",
+    "filters": {}
+  },
+  {
+    "id": "Q062",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "I want to dress up as a pirate for Halloween",
+    "target": "pirate costume",
+    "filters": {}
+  },
+  {
+    "id": "Q063",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "carry toiletries in a hotel bathroom",
+    "target": "toiletry kit or wash bag",
+    "filters": {}
+  },
+  {
+    "id": "Q064",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "keep my hair off my face during tennis",
+    "target": "sports headband",
+    "filters": {}
+  },
+  {
+    "id": "Q065",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "I need to cover my clothes while cooking",
+    "target": "apron",
+    "filters": {}
+  },
+  {
+    "id": "Q066",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "a little purse to hold in my hand at prom",
+    "target": "evening clutch",
+    "filters": {}
+  },
+  {
+    "id": "Q067",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "something to hang a staff ID around my neck",
+    "target": "badge lanyard",
+    "filters": {}
+  },
+  {
+    "id": "Q068",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "I need cushioning under my arches for long shifts",
+    "target": "arch support insoles",
+    "filters": {}
+  },
+  {
+    "id": "Q069",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "what can I wear on my feet to cross a rocky river",
+    "target": "water footwear",
+    "filters": {}
+  },
+  {
+    "id": "Q070",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "keep my hands free while carrying essentials around my waist",
+    "target": "waist pack",
+    "filters": {}
+  },
+  {
+    "id": "Q071",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "something for my feet at ballroom dance practice",
+    "target": "ballroom dance footwear",
+    "filters": {}
+  },
+  {
+    "id": "Q072",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "keep my legs dry cycling through a downpour",
+    "target": "waterproof rain pants",
+    "filters": {}
+  },
+  {
+    "id": "Q073",
+    "split": "test",
+    "bucket": "usage_scenario",
+    "query": "store my necklaces without tangling at home",
+    "target": "necklace organizer with hooks or separate slots",
+    "filters": {}
+  },
+  {
+    "id": "Q074",
+    "split": "dev",
+    "bucket": "accessory_distractor",
+    "query": "jewelry cleaning cloth",
+    "target": "polishing cloth for jewelry",
+    "filters": {}
+  },
+  {
+    "id": "Q075",
+    "split": "dev",
+    "bucket": "accessory_distractor",
+    "query": "travel shoe bags",
+    "target": "individual footwear storage pouches",
+    "filters": {}
+  },
+  {
+    "id": "Q076",
+    "split": "dev",
+    "bucket": "accessory_distractor",
+    "query": "tuxedo studs",
+    "target": "formal shirt studs",
+    "filters": {}
+  },
+  {
+    "id": "Q077",
+    "split": "dev",
+    "bucket": "accessory_distractor",
+    "query": "garment bag for suits",
+    "target": "suit carrier",
+    "filters": {}
+  },
+  {
+    "id": "Q078",
+    "split": "dev",
+    "bucket": "accessory_distractor",
+    "query": "spare backs for ear studs",
+    "target": "earring fastener backs",
+    "filters": {}
+  },
+  {
+    "id": "Q079",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "diamond ring storage box",
+    "target": "presentation or storage box for rings",
+    "filters": {}
+  },
+  {
+    "id": "Q080",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "wedding ring size adjuster",
+    "target": "ring sizing insert",
+    "filters": {}
+  },
+  {
+    "id": "Q081",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "sneaker replacement laces",
+    "target": "replacement sneaker shoelaces",
+    "filters": {}
+  },
+  {
+    "id": "Q082",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "crocs clog decorations",
+    "target": "plug in shoe charms",
+    "filters": {}
+  },
+  {
+    "id": "Q083",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "reading glasses hard case",
+    "target": "rigid eyeglasses case",
+    "filters": {}
+  },
+  {
+    "id": "Q084",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "eyeglass neck cord",
+    "target": "eyewear retainer",
+    "filters": {}
+  },
+  {
+    "id": "Q085",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "pendant chain without pendant",
+    "target": "standalone necklace chain",
+    "filters": {}
+  },
+  {
+    "id": "Q086",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "lapel flower for a suit",
+    "target": "floral lapel pin",
+    "filters": {}
+  },
+  {
+    "id": "Q087",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "cedar shoe trees",
+    "target": "cedar shoe trees",
+    "filters": {}
+  },
+  {
+    "id": "Q088",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "suitcase protective cover",
+    "target": "outer luggage cover",
+    "filters": {}
+  },
+  {
+    "id": "Q089",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "purse replacement strap",
+    "target": "replacement handbag strap",
+    "filters": {}
+  },
+  {
+    "id": "Q090",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "tuxedo with pants",
+    "target": "formal tuxedo suit including trousers",
+    "filters": {}
+  },
+  {
+    "id": "Q091",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "ballet slippers for dancing",
+    "target": "ballet practice footwear",
+    "filters": {}
+  },
+  {
+    "id": "Q092",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "princess costume with dress",
+    "target": "princess dress costume",
+    "filters": {}
+  },
+  {
+    "id": "Q093",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "roller skates",
+    "target": "complete wheeled roller skates",
+    "filters": {}
+  },
+  {
+    "id": "Q094",
+    "split": "test",
+    "bucket": "accessory_distractor",
+    "query": "long handled shoe horn",
+    "target": "long reach shoehorn",
+    "filters": {}
+  },
+  {
+    "id": "Q095",
+    "split": "dev",
+    "bucket": "multi_hard_constraint",
+    "query": "cotton polo",
+    "target": "polo shirt",
+    "filters": {
+      "category": "polo",
+      "max_price_usd": 45.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "wool"
+      ],
+      "material": "cotton"
+    }
+  },
+  {
+    "id": "Q096",
+    "split": "dev",
+    "bucket": "multi_hard_constraint",
+    "query": "silver brooch",
+    "target": "decorative brooch",
+    "filters": {
+      "category": "brooch",
+      "max_price_usd": 35.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "plastic"
+      ],
+      "color": "silver"
+    }
+  },
+  {
+    "id": "Q097",
+    "split": "dev",
+    "bucket": "multi_hard_constraint",
+    "query": "black clogs",
+    "target": "clog footwear",
+    "filters": {
+      "category": "clog",
+      "max_price_usd": 65.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "fur"
+      ],
+      "color": "black"
+    }
+  },
+  {
+    "id": "Q098",
+    "split": "dev",
+    "bucket": "multi_hard_constraint",
+    "query": "polyester jumpsuit",
+    "target": "jumpsuit",
+    "filters": {
+      "category": "jumpsuit",
+      "max_price_usd": 45.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "wool"
+      ],
+      "material": "polyester"
+    }
+  },
+  {
+    "id": "Q099",
+    "split": "dev",
+    "bucket": "multi_hard_constraint",
+    "query": "white dress shirt",
+    "target": "dress shirt",
+    "filters": {
+      "category": "shirt",
+      "max_price_usd": 45.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "linen"
+      ],
+      "color": "white"
+    }
+  },
+  {
+    "id": "Q100",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "black loafers",
+    "target": "loafer footwear",
+    "filters": {
+      "category": "loafers",
+      "max_price_usd": 85.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "suede"
+      ],
+      "color": "black"
+    }
+  },
+  {
+    "id": "Q101",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "cotton jeans",
+    "target": "jeans",
+    "filters": {
+      "category": "jeans",
+      "max_price_usd": 60.0,
+      "min_rating": 4.1,
+      "must_exclude": [
+        "wool"
+      ],
+      "material": "cotton"
+    }
+  },
+  {
+    "id": "Q102",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "silver pendant necklace",
+    "target": "pendant necklace",
+    "filters": {
+      "category": "necklace",
+      "max_price_usd": 35.0,
+      "min_rating": 4.2,
+      "must_exclude": [
+        "leather"
+      ],
+      "color": "silver"
+    }
+  },
+  {
+    "id": "Q103",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "polyester necktie",
+    "target": "long necktie",
+    "filters": {
+      "category": "necktie",
+      "max_price_usd": 35.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "wool"
+      ],
+      "material": "polyester"
+    }
+  },
+  {
+    "id": "Q104",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "leather sandals",
+    "target": "sandals",
+    "filters": {
+      "category": "sandals",
+      "max_price_usd": 75.0,
+      "min_rating": 4.1,
+      "must_exclude": [
+        "suede"
+      ],
+      "material": "leather"
+    }
+  },
+  {
+    "id": "Q105",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "cotton bathrobe",
+    "target": "bathrobe",
+    "filters": {
+      "category": "robe",
+      "max_price_usd": 55.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "fleece"
+      ],
+      "material": "cotton"
+    }
+  },
+  {
+    "id": "Q106",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "black luggage",
+    "target": "suitcase or travel luggage",
+    "filters": {
+      "category": "luggage",
+      "max_price_usd": 150.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "leather"
+      ],
+      "color": "black"
+    }
+  },
+  {
+    "id": "Q107",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "gold wedding ring",
+    "target": "wedding ring",
+    "filters": {
+      "category": "ring",
+      "max_price_usd": 65.0,
+      "min_rating": 4.2,
+      "must_exclude": [
+        "silicone"
+      ],
+      "color": "gold"
+    }
+  },
+  {
+    "id": "Q108",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "cotton cardigan",
+    "target": "cardigan",
+    "filters": {
+      "category": "cardigan",
+      "max_price_usd": 50.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "wool"
+      ],
+      "material": "cotton"
+    }
+  },
+  {
+    "id": "Q109",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "black pumps",
+    "target": "heeled pumps",
+    "filters": {
+      "category": "pumps",
+      "max_price_usd": 80.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "suede"
+      ],
+      "color": "black"
+    }
+  },
+  {
+    "id": "Q110",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "polyester cargo pants",
+    "target": "cargo pants",
+    "filters": {
+      "category": "pants",
+      "max_price_usd": 60.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "denim"
+      ],
+      "material": "polyester"
+    }
+  },
+  {
+    "id": "Q111",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "silver chain",
+    "target": "necklace chain",
+    "filters": {
+      "category": "chain",
+      "max_price_usd": 40.0,
+      "min_rating": 4.3,
+      "must_exclude": [
+        "pearl"
+      ],
+      "color": "silver"
+    }
+  },
+  {
+    "id": "Q112",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "black crossbody",
+    "target": "crossbody handbag",
+    "filters": {
+      "category": "crossbody",
+      "max_price_usd": 55.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "nylon"
+      ],
+      "color": "black"
+    }
+  },
+  {
+    "id": "Q113",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "cotton pajamas",
+    "target": "sleepwear",
+    "filters": {
+      "category": "pajamas",
+      "max_price_usd": 40.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "fleece"
+      ],
+      "material": "cotton"
+    }
+  },
+  {
+    "id": "Q114",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "nylon duffel",
+    "target": "duffel",
+    "filters": {
+      "category": "duffel",
+      "max_price_usd": 125.0,
+      "min_rating": 3.9,
+      "must_exclude": [
+        "leather"
+      ],
+      "material": "nylon"
+    }
+  },
+  {
+    "id": "Q115",
+    "split": "test",
+    "bucket": "multi_hard_constraint",
+    "query": "polyester headband",
+    "target": "headband",
+    "filters": {
+      "category": "headband",
+      "max_price_usd": 30.0,
+      "min_rating": 4.0,
+      "must_exclude": [
+        "lace"
+      ],
+      "material": "polyester"
+    }
+  },
+  {
+    "id": "Q116",
+    "split": "dev",
+    "bucket": "verified_zero_hit",
+    "query": "silk necktie",
+    "target": "silk necktie",
+    "filters": {
+      "category": "necktie",
+      "max_price_usd": 3.0,
+      "min_rating": 4.8,
+      "must_exclude": [
+        "polyester"
+      ],
+      "material": "silk"
+    }
+  },
+  {
+    "id": "Q117",
+    "split": "dev",
+    "bucket": "verified_zero_hit",
+    "query": "purple tuxedo",
+    "target": "tuxedo",
+    "filters": {
+      "category": "tuxedo",
+      "max_price_usd": 20.0,
+      "min_rating": 4.7,
+      "must_exclude": [
+        "wool"
+      ],
+      "color": "purple"
+    }
+  },
+  {
+    "id": "Q118",
+    "split": "dev",
+    "bucket": "verified_zero_hit",
+    "query": "wool poncho",
+    "target": "poncho",
+    "filters": {
+      "category": "poncho",
+      "max_price_usd": 7.0,
+      "min_rating": 4.9,
+      "must_exclude": [
+        "acrylic"
+      ],
+      "material": "wool"
+    }
+  },
+  {
+    "id": "Q119",
+    "split": "dev",
+    "bucket": "verified_zero_hit",
+    "query": "leather satchel",
+    "target": "satchel",
+    "filters": {
+      "category": "satchel",
+      "max_price_usd": 9.0,
+      "min_rating": 4.8,
+      "must_exclude": [
+        "canvas"
+      ],
+      "material": "leather"
+    }
+  },
+  {
+    "id": "Q120",
+    "split": "dev",
+    "bucket": "verified_zero_hit",
+    "query": "pink soccer cleats",
+    "target": "soccer cleats",
+    "filters": {
+      "category": "cleats",
+      "max_price_usd": 12.0,
+      "min_rating": 4.9,
+      "must_exclude": [
+        "leather"
+      ],
+      "color": "pink"
+    }
+  },
+  {
+    "id": "Q121",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "silver cufflinks",
+    "target": "cufflinks",
+    "filters": {
+      "category": "cufflinks",
+      "max_price_usd": 4.0,
+      "min_rating": 4.9,
+      "must_exclude": [
+        "brass"
+      ],
+      "material": "silver"
+    }
+  },
+  {
+    "id": "Q122",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "leather briefcase",
+    "target": "briefcase",
+    "filters": {
+      "category": "briefcase",
+      "max_price_usd": 15.0,
+      "min_rating": 4.7,
+      "must_exclude": [
+        "nylon"
+      ],
+      "material": "leather"
+    }
+  },
+  {
+    "id": "Q123",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "yellow rain pants",
+    "target": "rain pants",
+    "filters": {
+      "category": "rain pants",
+      "max_price_usd": 10.0,
+      "min_rating": 4.8,
+      "must_exclude": [
+        "polyester"
+      ],
+      "color": "yellow"
+    }
+  },
+  {
+    "id": "Q124",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "silk kimono",
+    "target": "kimono",
+    "filters": {
+      "category": "kimono",
+      "max_price_usd": 6.0,
+      "min_rating": 4.8,
+      "must_exclude": [
+        "polyester"
+      ],
+      "material": "silk"
+    }
+  },
+  {
+    "id": "Q125",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "purple suitcase",
+    "target": "suitcase",
+    "filters": {
+      "category": "suitcase",
+      "max_price_usd": 25.0,
+      "min_rating": 4.8,
+      "must_exclude": [
+        "nylon"
+      ],
+      "color": "purple"
+    }
+  },
+  {
+    "id": "Q126",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "wool tuxedo",
+    "target": "tuxedo",
+    "filters": {
+      "category": "tuxedo",
+      "max_price_usd": 35.0,
+      "min_rating": 4.6,
+      "must_exclude": [
+        "polyester"
+      ],
+      "material": "wool"
+    }
+  },
+  {
+    "id": "Q127",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "red ballet flats",
+    "target": "ballet flats",
+    "filters": {
+      "category": "ballet flats",
+      "max_price_usd": 9.0,
+      "min_rating": 4.8,
+      "must_exclude": [
+        "leather"
+      ],
+      "color": "red"
+    }
+  },
+  {
+    "id": "Q128",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "gold anklet",
+    "target": "anklet",
+    "filters": {
+      "category": "anklet",
+      "max_price_usd": 3.0,
+      "min_rating": 4.9,
+      "must_exclude": [
+        "silver"
+      ],
+      "material": "gold"
+    }
+  },
+  {
+    "id": "Q129",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "green overalls",
+    "target": "overalls",
+    "filters": {
+      "category": "overalls",
+      "max_price_usd": 10.0,
+      "min_rating": 4.9,
+      "must_exclude": [
+        "denim"
+      ],
+      "color": "green"
+    }
+  },
+  {
+    "id": "Q130",
+    "split": "test",
+    "bucket": "verified_zero_hit",
+    "query": "cashmere cardigan",
+    "target": "cardigan",
+    "filters": {
+      "category": "cardigan",
+      "max_price_usd": 20.0,
+      "min_rating": 4.7,
+      "must_exclude": [
+        "wool"
+      ],
+      "material": "cashmere"
+    }
+  }
+]

@@ -24,6 +24,12 @@ class Settings(BaseSettings):
 
     redis_url: str = ""
     database_path: Path = PROJECT_ROOT / "data" / "shelfscout.db"
+    dense_index_dir: Path = PROJECT_ROOT / "data" / "index"
+    embedding_model_dir: Path = Path.home() / ".cache/chroma/onnx_models/all-MiniLM-L6-v2/onnx"
+    reranker_model_dir: Path = Path.home() / ".cache/shelfscout/models/ms-marco-MiniLM-L-6-v2"
+    enable_dense_retrieval: bool = True
+    # Frozen M8B gate: E4 lost 4.44 pp in P@1 vs E3.
+    enable_reranker: bool = False
     usd_to_cny_rate: float = 7.25
 
 
