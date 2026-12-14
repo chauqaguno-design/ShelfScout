@@ -75,13 +75,22 @@ export interface CouponInfo {
   active: boolean
   remaining_uses: number
 }
+export interface SkuQuantity { sku_id: string; quantity: number }
+export interface Selection extends SkuQuantity { skus: SkuInfo[] }
+export interface OrderLineItem extends SkuQuantity {
+  parent_asin: string; color: string; size: string
+  unit_price_cents: number; line_subtotal_cents: number
+}
+export interface QuoteLineItem extends OrderLineItem { sku_version: number }
 export interface QuoteSnapshot {
   quote_id: string
   session_id: string
-  sku_id: string
+  sku_id: string | null
   quantity: number
-  unit_price_cents: number
-  sku_version: number
+  unit_price_cents: number | null
+  sku_version: number | null
+  item_count: number
+  items: QuoteLineItem[]
   coupon_code: string | null
   discount_cents: number
   final_price_cents: number
@@ -89,13 +98,19 @@ export interface QuoteSnapshot {
   expires_at: string
   subtotal_cents: number
 }
-export interface QuoteCardData { quote: QuoteSnapshot; sku: SkuInfo | null; product: ProductRecord | null }
+export interface QuoteCardData {
+  quote: QuoteSnapshot; sku: SkuInfo | null; product: ProductRecord | null
+  items: (QuoteLineItem & { sku: SkuInfo; product: ProductRecord })[]
+  coupon_title: string | null
+}
 export interface OrderRecord {
   order_id: string
   idempotency_key: string
   session_id: string
   quote_id: string
-  sku_id: string
+  sku_id: string | null
+  item_count: number
+  items: OrderLineItem[]
   quantity: number
   coupon_code: string | null
   subtotal_cents: number
@@ -114,6 +129,8 @@ export interface ConfirmOrderResult {
   error_code: string | null
   substitutes: ProductRecord[]
   current_sku?: SkuInfo | null
+  drifted_sku_id: string | null
+  drifted_parent_asin: string | null
 }
 export interface ProductDetailResponse { product: ProductRecord; skus: SkuInfo[]; active_coupons: CouponInfo[] }
 export interface MemoryFact { key: string; value: string; source: string; updated_at: string }
@@ -164,6 +181,9 @@ export interface Shortlist {
     subtotal_cents: number; missing_price_count: number
     split_discount_cents: number; split_final_cents: number
     reference_threshold_cents: number | null; reference_discount_cents: number | null
+    bundle_coupon_code: string | null; bundle_coupon_title: string | null
+    bundle_discount_cents: number; bundle_final_cents: number
+    next_coupon_code: string | null; next_coupon_title: string | null
     gap_cents: number | null
   }
 }
@@ -180,7 +200,10 @@ export interface Session {
   memories: MemoryFact[]
   history: { role: 'user' | 'assistant'; content: string }[]
   pending_quote: QuoteCardData | null
-  orders: OrderRecord[]
+  orders: (Omit<OrderRecord, 'items'> & {
+    items: (OrderLineItem & { title: string; title_zh: string | null })[]
+    coupon_title: string | null
+  })[]
   recent_traces: SavedTrace[]
   active_coupons: CouponInfo[]
 }

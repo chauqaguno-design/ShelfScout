@@ -9,6 +9,7 @@ from typing import Any, Callable, Literal
 from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -18,13 +19,13 @@ from app.cache import CacheStore, InMemoryCache, RedisCache, build_cache
 from app.checkout import (
     SimulatedPostCommitTimeout, confirm_order, ensure_skus_for_product, list_active_coupons,
     expire_pending_quotes, seed_default_coupons, simulate_sku_drift, summarize_shortlist,
-    swap_candidates,
+    create_bundle_quote_snapshot, order_from_row, quote_from_row, swap_candidates,
 )
 from app.config import settings
 from app import db, memory
 from app.db import connect_db, get_product, init_db, load_session
 from app.llm import DeepSeekClient
-from app.schemas import OrderRecord, ProductRecord, QuoteSnapshot, SkuInfo
+from app.schemas import ProductRecord, QuoteSnapshot, SkuInfo
 from app.translate import ensure_titles_zh
 
 
@@ -67,6 +68,18 @@ class StagePatch(BaseModel):
     replace: Replacement | None = None
 
 
+class BundleLineRequest(BaseModel):
+    sku_id: str
+    quantity: int = Field(strict=True, gt=0)
+
+
+class BundleQuoteRequest(BaseModel):
+    session_id: str
+    items: list[BundleLineRequest] = Field(min_length=1)
+    coupon_code: str | None = None
+    auto_best_coupon: bool = True
+
+
 class CheckoutConfirmRequest(BaseModel):
     session_id: str
     quote_id: str
@@ -89,14 +102,35 @@ def _get_sku(conn, sku_id: str) -> SkuInfo | None:
     return SkuInfo(**dict(row)) if row else None
 
 
+def _coupon_title(conn, code):
+    if code:
+        row = conn.execute("SELECT title FROM coupons WHERE coupon_code=?", (code,)).fetchone()
+        return row[0] if row else None
+
+
 def _enrich_quote(conn, quote: QuoteSnapshot, usd_to_cny: float) -> dict[str, Any]:
-    sku = _get_sku(conn, quote.sku_id)
-    product = get_product(conn, sku.parent_asin, usd_to_cny) if sku else None
+    items = [
+        {**line.model_dump(), "sku": _get_sku(conn, line.sku_id),
+         "product": get_product(conn, line.parent_asin, usd_to_cny)}
+        for line in quote.items
+    ]
+    single = items[0] if len(items) == 1 else {}
     return {
-        "quote": quote.model_dump(),
-        "sku": sku.model_dump() if sku else None,
-        "product": product,
+        "quote": quote.model_dump(), "sku": single.get("sku"), "product": single.get("product"),
+        "items": items, "coupon_title": _coupon_title(conn, quote.coupon_code),
     }
+
+
+def _enrich_order(conn, row):
+    order = order_from_row(conn, row).model_dump()
+    order["coupon_title"] = _coupon_title(conn, order["coupon_code"])
+    for item in order["items"]:
+        titles = conn.execute(
+            """SELECT title, title_zh FROM products LEFT JOIN title_translations USING(parent_asin)
+               WHERE parent_asin=?""", (item["parent_asin"],),
+        ).fetchone()
+        item.update(dict(titles))
+    return order
 
 
 def _products(conn, ids, rate):
@@ -217,8 +251,6 @@ def create_app(
                     extra_ids.extend(i.parent_asin for i in result.compare_report.items)
                 products_to_show.extend(_products(conn, dict.fromkeys(extra_ids), rate))
                 titles = ensure_titles_zh(conn, products_to_show, active_translator)
-                if card_product:
-                    card["product"] = card_product.model_dump()
                 for item in items:
                     item.title_zh = titles.get(item.parent_asin)
                 _save_turn_stage(conn, result)
@@ -239,7 +271,7 @@ def create_app(
                 if result.compare_report:
                     yield _sse("compare_report", result.compare_report.model_dump())
                 if card:
-                    yield _sse("quote_card", card)
+                    yield _sse("quote_card", jsonable_encoder(card))
                 if result.bundle_estimate:
                     yield _sse("bundle_plan", result.bundle_estimate.model_dump())
                 if result.suggestions:
@@ -265,6 +297,18 @@ def create_app(
             "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
         })
 
+    @api.post("/api/checkout/bundle-quote")
+    def bundle_quote(req: BundleQuoteRequest):
+        with session_lock(req.session_id), closing(connect_db(path)) as conn:
+            try:
+                quote = create_bundle_quote_snapshot(
+                    conn, req.session_id, [(i.sku_id, i.quantity) for i in req.items],
+                    req.coupon_code, auto_best_coupon=req.auto_best_coupon,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            return _enrich_quote(conn, quote, rate)
+
     @api.post("/api/checkout/confirm")
     def confirm(req: CheckoutConfirmRequest):
         with closing(connect_db(path)) as conn:
@@ -273,8 +317,6 @@ def create_app(
                     conn, req.session_id, req.quote_id, req.idempotency_key, cache=cache,
                     simulate_timeout_after_commit=req.simulate_timeout_after_commit,
                 )
-                if res.substitutes:
-                    ensure_titles_zh(conn, res.substitutes, active_translator)
                 return res.model_dump()
             except SimulatedPostCommitTimeout:
                 return JSONResponse(status_code=504, content={
@@ -412,8 +454,10 @@ def create_app(
                 conn.execute(
                     """UPDATE quote_snapshots SET status='EXPIRED'
                        WHERE session_id=? AND status='PENDING'
-                       AND sku_id IN (SELECT sku_id FROM skus WHERE parent_asin=?)""",
-                    (session_id, old),
+                       AND (sku_id IN (SELECT sku_id FROM skus WHERE parent_asin=?)
+                            OR quote_id IN (SELECT quote_id FROM quote_items JOIN skus USING(sku_id)
+                                            WHERE parent_asin=?))""",
+                    (session_id, old, old),
                 )
             db.save_stage(conn, session_id, stage)
             return {"active_tab": stage["active_tab"]}
@@ -428,7 +472,7 @@ def create_app(
                    AND julianday(expires_at)>julianday('now') ORDER BY rowid DESC LIMIT 1""",
                 (session_id,),
             ).fetchone()
-            pending = _enrich_quote(conn, QuoteSnapshot(**dict(row)), rate) if row else None
+            pending = _enrich_quote(conn, quote_from_row(conn, row), rate) if row else None
             orders = conn.execute(
                 "SELECT * FROM orders WHERE session_id=? ORDER BY rowid DESC", (session_id,)
             )
@@ -445,7 +489,7 @@ def create_app(
                 "session_id": session_id, "preferences": ledger, "history": history,
                 "memories": [m.model_dump() for m in db.list_user_memories(conn)],
                 "stage": _stage_view(conn, db.load_stage(conn, session_id), rate),
-                "pending_quote": pending, "orders": [OrderRecord(**dict(o)) for o in orders],
+                "pending_quote": pending, "orders": [_enrich_order(conn, o) for o in orders],
                 "recent_traces": traces, "active_coupons": list_active_coupons(conn),
             }
 
@@ -460,12 +504,13 @@ def create_app(
         return {"ok": True, "session_id": session_id}
 
     @api.get("/api/products/{parent_asin}")
-    def product_detail(parent_asin: str):
+    def product_detail(parent_asin: str, translate: bool = True):
         with closing(connect_db(path)) as conn:
             product = get_product(conn, parent_asin, rate)
             if not product:
                 raise HTTPException(404, "Product not found")
-            ensure_titles_zh(conn, [product], active_translator)
+            if translate:
+                ensure_titles_zh(conn, [product], active_translator)
             skus = [] if product.price_usd is None else ensure_skus_for_product(
                 conn, parent_asin, category_aware=category_skus
             )

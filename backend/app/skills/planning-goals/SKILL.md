@@ -5,4 +5,4 @@ description: Multi-item scenario shopping under shared total budget or coupon th
 1. 把场景拆成 2–4 个不同品类，如徒步靴、背包、帽子。逐类调用 search_catalog，遵守排除项，非代购时参考长期偏好。
 2. 选出 2–4 件真实且有价的商品（price_usd IS NOT NULL）。必须调用 estimate_bundle(parent_asins, budget_usd)，换款后重新试算。禁止心算总价或满减门槛。
 3. 逐件说明用途及真实美元、人民币价格。按试算结果列出小计、最优可用券、券后价和是否超预算。接近下一档时说明还差多少（如 SAVE20 满 $80 减 $15）。
-4. 组合价仅供规划，实际报价和下单须由用户逐个 SKU 确认，不能承诺跨 SKU 核销。
+4. 引导用户在右侧「选购清单」为每件商品选定模拟规格和数量，点击「生成合并报价」。仅当用户本人确认后，系统才在一笔本地原子事务中扣库存并核销整单满减券。严禁代用户下单或声称已下单。

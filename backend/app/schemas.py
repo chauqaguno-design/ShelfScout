@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ProductRecord(BaseModel):
@@ -140,23 +140,43 @@ class CouponInfo(BaseModel):
     remaining_uses: int
 
 
+class OrderLineItem(BaseModel):
+    sku_id: str
+    parent_asin: str = ""
+    color: str = ""
+    size: str = ""
+    quantity: int
+    unit_price_cents: int
+    line_subtotal_cents: int
+
+
+class QuoteLineItem(OrderLineItem):
+    sku_version: int
+
+
 class QuoteSnapshot(BaseModel):
     quote_id: str
     session_id: str
-    sku_id: str
+    sku_id: str | None = None
     quantity: int
-    unit_price_cents: int
-    sku_version: int
+    unit_price_cents: int | None = None
+    sku_version: int | None = None
+    item_count: int = 1
+    items: list[QuoteLineItem] = Field(default_factory=list)
+    subtotal_cents: int | None = None
     coupon_code: str | None
     discount_cents: int
     final_price_cents: int
     status: Literal["PENDING", "EXPIRED", "DRIFTED", "CONFIRMED"]
     expires_at: str
 
-    @computed_field
-    @property
-    def subtotal_cents(self) -> int:
-        return self.unit_price_cents * self.quantity
+    @model_validator(mode="after")
+    def fill_subtotal(self):
+        if self.unit_price_cents is not None:
+            self.subtotal_cents = self.unit_price_cents * self.quantity
+        elif self.subtotal_cents is None:
+            self.subtotal_cents = sum(item.line_subtotal_cents for item in self.items)
+        return self
 
 
 class OrderRecord(BaseModel):
@@ -164,7 +184,9 @@ class OrderRecord(BaseModel):
     idempotency_key: str
     session_id: str
     quote_id: str
-    sku_id: str
+    sku_id: str | None = None
+    item_count: int = 1
+    items: list[OrderLineItem] = Field(default_factory=list)
     quantity: int
     coupon_code: str | None
     subtotal_cents: int
@@ -209,6 +231,8 @@ class ConfirmOrderResult(BaseModel):
     error_code: str | None = None
     substitutes: list[ProductRecord] = Field(default_factory=list)
     current_sku: SkuInfo | None = None
+    drifted_sku_id: str | None = None
+    drifted_parent_asin: str | None = None
 
 
 class AgentTurnResult(BaseModel):

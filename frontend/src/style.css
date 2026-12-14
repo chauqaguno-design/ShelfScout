@@ -234,7 +234,7 @@ body:has(.evidence[open]) { overflow: hidden }
 .filters { position: sticky; top: 0; background: white; z-index: 1; padding: 14px 0; border-bottom: 1px solid var(--line); font-size: 13px }
 .filters input { accent-color: var(--teal); width: 16px; height: 16px; margin: 0 }
 .filters label { cursor: pointer }
-.filters select { background: white; border-radius: 8px; border: 1px solid var(--line); color: inherit; padding: 7px; font: inherit }
+.filters select, .variant select, .drill select { background: white; border-radius: 8px; border: 1px solid var(--line); color: inherit; padding: 7px; font: inherit }
 .selection { background: var(--mint); padding: 8px 12px; border-radius: 9px; flex-basis: 100%; color: var(--teal) }
 .selection button:first-child { margin-left: auto }
 .stage .products { gap: 14px; align-items: start }
@@ -252,6 +252,22 @@ body:has(.evidence[open]) { overflow: hidden }
 .best { background: var(--mint); color: var(--teal); font-weight: 600 }
 .best small { color: inherit; display: block }
 .list-head { margin-block: 18px 8px }
+.variant { flex-wrap: wrap; font-size: 12px; gap: 6px }
+.variant select { flex: 1 1 140px; min-width: 0; max-width: 100% }
+.stepper { flex-wrap: nowrap; gap: 6px }
+.product .stepper button { min-width: 28px; padding: 5px 7px }
+.stepper b { min-width: 12px; text-align: center }
+.drill label { font-size: 13px; min-width: 0; max-width: 100% }
+.drill select { max-width: min(275px, 100%); text-overflow: ellipsis }
+.quote-lines :is(th, td) { min-width: 0; padding: 8px 6px; border: 0; border-bottom: 1px solid var(--line) }
+.quote-lines th:first-child { position: static; max-width: none }
+.quote-lines :is(th, td):not(:first-child) { text-align: right; white-space: nowrap; width: 1% }
+.quote-lines small, .receipt-line small { display: block }
+.quote-lines .danger small { color: inherit }
+.receipt-line { display: flex; justify-content: space-between; gap: 12px; margin-block: 10px }
+.receipt-line b { white-space: nowrap }
+.quote input { accent-color: var(--teal) }
+.quote label { font-size: 13px }
 .bill { padding: 18px; border: 1px solid var(--line); border-radius: 12px; margin-top: 16px; display: grid; gap: 10px }
 .bill p { font-size: 13px; color: #455b5e }
 .bundle-item { width: 100% }

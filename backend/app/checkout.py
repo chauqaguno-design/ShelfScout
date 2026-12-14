@@ -9,8 +9,10 @@ from app.db import get_product, load_session, row_to_product
 from app.schemas import (
     ConfirmOrderResult,
     CouponInfo,
+    OrderLineItem,
     OrderRecord,
     ProductRecord,
+    QuoteLineItem,
     QuoteSnapshot,
     PreferenceLedger,
     SkuInfo,
@@ -72,11 +74,21 @@ def list_active_coupons(conn) -> list[CouponInfo]:
     return [CouponInfo(**dict(row)) for row in rows]
 
 
+def _best_coupon(coupons, subtotal):
+    return max((c for c in coupons if subtotal >= c.min_spend_cents),
+               key=lambda c: c.discount_cents, default=None)
+
+
 def summarize_shortlist(conn, products):
     prices = sorted((round(p.price_usd * 100) for p in products if p.price_usd is not None),
                     reverse=True)
     subtotal = sum(prices)
-    coupons = sorted(list_active_coupons(conn), key=lambda c: -c.discount_cents)
+    coupons = list_active_coupons(conn)
+    best = _best_coupon(coupons, subtotal)
+    discount = min(subtotal, best.discount_cents) if best else 0
+    higher = next((c for c in coupons if c.min_spend_cents > subtotal
+                   and c.discount_cents > discount), None)
+    coupons.sort(key=lambda c: -c.discount_cents)
     # Simulate separate orders without reserving or redeeming any coupon.
     savings = 0
     for price in prices:
@@ -93,7 +105,13 @@ def summarize_shortlist(conn, products):
         "split_final_cents": subtotal - savings,
         "reference_threshold_cents": reference.min_spend_cents if reference else None,
         "reference_discount_cents": reference.discount_cents if reference else None,
-        "gap_cents": max(0, reference.min_spend_cents - subtotal) if reference else None,
+        "bundle_coupon_code": best.coupon_code if best else None,
+        "bundle_coupon_title": best.title if best else None,
+        "bundle_discount_cents": discount,
+        "bundle_final_cents": subtotal - discount,
+        "next_coupon_code": higher.coupon_code if higher else None,
+        "next_coupon_title": higher.title if higher else None,
+        "gap_cents": higher.min_spend_cents - subtotal if higher else 0,
     }
 
 
@@ -107,37 +125,123 @@ def _sku(conn, sku_id):
 def create_quote_snapshot(
     conn, session_id, sku_id, quantity=1, coupon_code=None, ttl_seconds=180
 ) -> QuoteSnapshot:
-    if type(quantity) is not int or quantity < 1:
-        raise ValueError("Quantity must be a positive integer")
-    sku = _sku(conn, sku_id)
-    if sku.stock < quantity:
-        raise ValueError("Insufficient stock")
-    subtotal = sku.price_cents * quantity
-    discount = 0
-    if coupon_code is not None:
-        coupon = conn.execute("SELECT * FROM coupons WHERE coupon_code=?", (coupon_code,)).fetchone()
-        if not coupon or coupon["active"] != 1:
-            raise ValueError("Coupon not found or inactive")
-        if coupon["remaining_uses"] < 1:
-            raise ValueError("Coupon exhausted")
-        if subtotal < coupon["min_spend_cents"]:
-            raise ValueError(f"Coupon requires minimum spend of {coupon['min_spend_cents']} cents")
-        discount = min(coupon["discount_cents"], subtotal)
-    quote = QuoteSnapshot(
-        quote_id=uuid4().hex, session_id=session_id, sku_id=sku_id, quantity=quantity,
-        unit_price_cents=sku.price_cents, sku_version=sku.version, coupon_code=coupon_code,
-        discount_cents=discount, final_price_cents=subtotal - discount, status="PENDING",
-        expires_at=(datetime.now(UTC) + timedelta(seconds=ttl_seconds)).isoformat(),
-    )
+    # Legacy callers can have multiple independent single-SKU quotes pending.
+    return _create_quote(conn, session_id, [(sku_id, quantity)], coupon_code,
+                         auto_best_coupon=False, ttl_seconds=ttl_seconds, replace_pending=False)
+
+
+def create_bundle_quote_snapshot(
+    conn, session_id, items: list[tuple[str, int]], coupon_code: str | None = None, *,
+    auto_best_coupon: bool = True, ttl_seconds: int = 180,
+) -> QuoteSnapshot:
+    return _create_quote(conn, session_id, items, coupon_code,
+                         auto_best_coupon=auto_best_coupon, ttl_seconds=ttl_seconds,
+                         replace_pending=True)
+
+
+def _create_quote(conn, session_id, items, coupon_code, *, auto_best_coupon, ttl_seconds,
+                  replace_pending):
+    quantities = {}
+    for sku_id, qty in items:
+        if not isinstance(sku_id, str) or not sku_id.strip():
+            raise ValueError("Missing SKU")
+        if type(qty) is not int or qty < 1:
+            raise ValueError("Quantity must be a positive integer")
+        quantities[sku_id] = quantities.get(sku_id, 0) + qty
+    if not 1 <= len(quantities) <= 8:
+        raise ValueError("Expected 1–8 distinct SKUs")
+
     with conn:
+        if replace_pending:
+            expire_pending_quotes(conn, session_id)
+        lines = []
+        for sku_id, qty in sorted(quantities.items()):
+            sku = _sku(conn, sku_id)
+            if sku.stock < qty:
+                raise ValueError(f"Insufficient stock: {sku_id}")
+            lines.append(QuoteLineItem(
+                sku_id=sku_id, parent_asin=sku.parent_asin, color=sku.color, size=sku.size,
+                quantity=qty, unit_price_cents=sku.price_cents, sku_version=sku.version,
+                line_subtotal_cents=sku.price_cents * qty,
+            ))
+        subtotal = sum(line.line_subtotal_cents for line in lines)
+        coupon = None
+        if coupon_code is not None:
+            row = conn.execute("SELECT * FROM coupons WHERE coupon_code=?", (coupon_code,)).fetchone()
+            if not row or row["active"] != 1:
+                raise ValueError("Coupon not found or inactive")
+            coupon = CouponInfo(**dict(row))
+            if coupon.remaining_uses < 1:
+                raise ValueError("Coupon exhausted")
+            if subtotal < coupon.min_spend_cents:
+                raise ValueError(f"Coupon requires minimum spend of {coupon.min_spend_cents} cents")
+        elif auto_best_coupon:
+            coupon = _best_coupon(list_active_coupons(conn), subtotal)
+        discount = min(coupon.discount_cents, subtotal) if coupon else 0
+        single = lines[0] if len(lines) == 1 else None
+        quote = QuoteSnapshot(
+            quote_id=uuid4().hex, session_id=session_id, quantity=sum(quantities.values()),
+            sku_id=single.sku_id if single else None,
+            unit_price_cents=single.unit_price_cents if single else None,
+            sku_version=single.sku_version if single else None,
+            item_count=len(lines), items=lines, subtotal_cents=subtotal,
+            coupon_code=coupon.coupon_code if coupon else None,
+            discount_cents=discount, final_price_cents=subtotal - discount, status="PENDING",
+            expires_at=(datetime.now(UTC) + timedelta(seconds=ttl_seconds)).isoformat(),
+        )
         conn.execute(
             """INSERT INTO quote_snapshots(quote_id, session_id, sku_id, quantity, unit_price_cents,
-               sku_version, coupon_code, discount_cents, final_price_cents, status, expires_at)
+               sku_version, coupon_code, discount_cents, final_price_cents, status, expires_at,
+               subtotal_cents, item_count)
                VALUES (:quote_id, :session_id, :sku_id, :quantity, :unit_price_cents, :sku_version,
-                       :coupon_code, :discount_cents, :final_price_cents, :status, :expires_at)""",
-            quote.model_dump(),
+                       :coupon_code, :discount_cents, :final_price_cents, :status, :expires_at,
+                       :subtotal_cents, :item_count)""",
+            quote.model_dump(exclude={"items"}),
+        )
+        conn.executemany(
+            """INSERT INTO quote_items(quote_id,line_index,sku_id,quantity,unit_price_cents,sku_version)
+               VALUES (?,?,?,?,?,?)""",
+            [(quote.quote_id, i, line.sku_id, line.quantity, line.unit_price_cents, line.sku_version)
+             for i, line in enumerate(lines)],
         )
     return quote
+
+
+def quote_from_row(conn, row) -> QuoteSnapshot:
+    rows = conn.execute(
+        """SELECT i.*, s.parent_asin, s.color, s.size,
+                  i.quantity * i.unit_price_cents AS line_subtotal_cents
+           FROM quote_items i JOIN skus s USING(sku_id) WHERE quote_id=? ORDER BY i.sku_id""",
+        (row["quote_id"],),
+    )
+    items = [QuoteLineItem(**dict(r)) for r in rows]
+    if not items and row["sku_id"] and row["item_count"] == 1:
+        sku = _sku(conn, row["sku_id"])
+        items = [QuoteLineItem(**dict(row), parent_asin=sku.parent_asin, color=sku.color,
+                               size=sku.size, line_subtotal_cents=row["quantity"] * row["unit_price_cents"])]
+    quote = QuoteSnapshot(**dict(row), items=items)
+    if (not items or len(items) != quote.item_count
+            or sum(i.quantity for i in items) != quote.quantity
+            or sum(i.line_subtotal_cents for i in items) != quote.subtotal_cents
+            or quote.subtotal_cents - quote.discount_cents != quote.final_price_cents):
+        raise ValueError("Inconsistent quote items")
+    return quote
+
+
+def order_from_row(conn, row) -> OrderRecord:
+    rows = conn.execute(
+        """SELECT i.*, s.parent_asin, s.color, s.size,
+                  i.quantity * i.unit_price_cents AS line_subtotal_cents
+           FROM order_items i JOIN skus s USING(sku_id) WHERE order_id=? ORDER BY i.line_index""",
+        (row["order_id"],),
+    )
+    items = [OrderLineItem(**dict(r)) for r in rows]
+    if not items and row["sku_id"] and row["item_count"] == 1:
+        sku = _sku(conn, row["sku_id"])
+        items = [OrderLineItem(**dict(row), parent_asin=sku.parent_asin, color=sku.color,
+                               size=sku.size, unit_price_cents=row["subtotal_cents"] // row["quantity"],
+                               line_subtotal_cents=row["subtotal_cents"])]
+    return OrderRecord(**dict(row), items=items)
 
 
 def simulate_sku_drift(
@@ -272,57 +376,60 @@ def confirm_order(
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise ValueError("Missing idempotency_key")
 
-    def replay():
-        row = conn.execute(
-            "SELECT * FROM orders WHERE idempotency_key=?", (idempotency_key,)
-        ).fetchone()
-        if row:
-            if (row["session_id"], row["quote_id"]) != (session_id, quote_id):
-                return _reject("IDEMPOTENCY_CONFLICT")
-            return ConfirmOrderResult(
-                ok=True, idempotent_replay=True, order=OrderRecord(**dict(row))
-            )
-
-    if prior := replay():
-        return prior
     conn.execute("BEGIN IMMEDIATE")
     with conn:
-        if prior := replay():
-            return prior
+        prior = conn.execute(
+            "SELECT * FROM orders WHERE idempotency_key=?", (idempotency_key,)
+        ).fetchone()
+        if prior:
+            if (prior["session_id"], prior["quote_id"]) != (session_id, quote_id):
+                return _reject("IDEMPOTENCY_CONFLICT")
+            return ConfirmOrderResult(
+                ok=True, idempotent_replay=True, order=order_from_row(conn, prior)
+            )
         row = conn.execute(
             "SELECT * FROM quote_snapshots WHERE quote_id=? AND session_id=?", (quote_id, session_id)
         ).fetchone()
         if not row:
             return _reject("QUOTE_NOT_FOUND")
-        q = QuoteSnapshot(**dict(row))
-        status_sql = "UPDATE quote_snapshots SET status=? WHERE quote_id=?"
-        if q.status == "EXPIRED":
+        status_sql = "UPDATE quote_snapshots SET status=? WHERE quote_id=? AND status='PENDING'"
+        if row["status"] == "EXPIRED":
             return _reject("QUOTE_EXPIRED")
-        if q.status != "PENDING":
+        if row["status"] != "PENDING":
             return _reject("QUOTE_NOT_PENDING")
-        expires = datetime.fromisoformat(q.expires_at)
+        expires = datetime.fromisoformat(row["expires_at"])
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=UTC)
         if datetime.now(UTC) >= expires:
             conn.execute(status_sql, ("EXPIRED", quote_id))
             return _reject("QUOTE_EXPIRED")
 
-        sku = _sku(conn, q.sku_id)
+        q = quote_from_row(conn, row)
         drift = None
-        if sku.stock < q.quantity:
-            drift = "OUT_OF_STOCK"
-        elif sku.price_cents != q.unit_price_cents:
-            drift = "PRICE_CHANGED"
-        elif sku.version != q.sku_version:
-            drift = "VERSION_CONFLICT"
-        if not drift:
-            updated = conn.execute(
-                """UPDATE skus SET stock=stock-?, version=version+1, updated_at=CURRENT_TIMESTAMP
-                   WHERE sku_id=? AND stock>=? AND version=? AND price_cents=?""",
-                (q.quantity, q.sku_id, q.quantity, q.sku_version, q.unit_price_cents),
-            )
-            if updated.rowcount != 1:
+        for line in q.items:
+            sku = _sku(conn, line.sku_id)
+            if sku.stock < line.quantity:
+                drift = "OUT_OF_STOCK"
+            elif sku.price_cents != line.unit_price_cents:
+                drift = "PRICE_CHANGED"
+            elif sku.version != line.sku_version:
                 drift = "VERSION_CONFLICT"
+            if drift:
+                break
+
+        if not drift:
+            for line in q.items:
+                updated = conn.execute(
+                    """UPDATE skus SET stock=stock-?, version=version+1, updated_at=CURRENT_TIMESTAMP
+                       WHERE sku_id=? AND stock>=? AND version=? AND price_cents=?""",
+                    (line.quantity, line.sku_id, line.quantity, line.sku_version,
+                     line.unit_price_cents),
+                )
+                if updated.rowcount != 1:
+                    conn.rollback()
+                    sku = _sku(conn, line.sku_id)
+                    drift = "VERSION_CONFLICT"
+                    break
         if drift:
             conn.execute(status_sql, ("DRIFTED", quote_id))
         else:
@@ -334,23 +441,37 @@ def confirm_order(
                 if redeemed.rowcount != 1:
                     conn.rollback()
                     return _reject("COUPON_EXHAUSTED")
-            conn.execute(status_sql, ("CONFIRMED", quote_id))
+            if conn.execute(status_sql, ("CONFIRMED", quote_id)).rowcount != 1:
+                conn.rollback()
+                return _reject("QUOTE_NOT_PENDING")
+            order_id = uuid4().hex
             row = conn.execute(
                 """INSERT INTO orders(order_id, idempotency_key, session_id, quote_id, sku_id,
-                   quantity, coupon_code, subtotal_cents, discount_cents, final_price_cents)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
-                (uuid4().hex, idempotency_key, session_id, quote_id, q.sku_id, q.quantity,
-                 q.coupon_code, q.subtotal_cents, q.discount_cents, q.final_price_cents),
+                   quantity, coupon_code, subtotal_cents, discount_cents, final_price_cents, item_count)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+                (order_id, idempotency_key, session_id, quote_id, q.sku_id, q.quantity,
+                 q.coupon_code, q.subtotal_cents, q.discount_cents, q.final_price_cents, q.item_count),
             ).fetchone()
-            order = OrderRecord(**dict(row))
+            inserted = conn.executemany(
+                """INSERT INTO order_items(order_id,line_index,sku_id,quantity,unit_price_cents)
+                   VALUES (?,?,?,?,?)""",
+                [(order_id, i, item.sku_id, item.quantity, item.unit_price_cents)
+                 for i, item in enumerate(q.items)],
+            )
+            if inserted.rowcount != q.item_count:
+                raise sqlite3.IntegrityError("Incomplete order items")
+            order = order_from_row(conn, row)
 
     # Release the write lock before catalog search or simulated response loss.
     if drift:
         alternatives = find_substitutes(
-            conn, sku.parent_asin, q.unit_price_cents / 100, ledger=load_session(conn, session_id)[0]
+            conn, sku.parent_asin, line.unit_price_cents / 100,
+            ledger=load_session(conn, session_id)[0],
+            exclude_asins=[item.parent_asin for item in q.items],
         )
         return ConfirmOrderResult(
-            ok=False, error_code=drift, substitutes=alternatives, current_sku=sku
+            ok=False, error_code=drift, substitutes=alternatives, current_sku=sku,
+            drifted_sku_id=sku.sku_id, drifted_parent_asin=sku.parent_asin,
         )
     if simulate_timeout_after_commit:
         raise SimulatedPostCommitTimeout("Order committed before response timeout")

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, shallowRef } from 'vue'
-import { cacheRate, clearMemories, deleteMemory, getHealth, getSession, memoryCandidates, newId,
+import { computed, nextTick, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { bundleQuote, couponRule, getProductDetail, cacheRate, clearMemories, deleteMemory, getHealth, getSession, memoryCandidates, newId,
   patchPreferences, patchStage, putShortlist, saveMemory, streamChat, triggerDrift, usd } from './api'
 import type { Replacement, Tab, DriftMode, DriftResult, Health, MemoryFact, Message, PreferencePatchRequest,
-  ProductRecord, QuoteCardData, Session, SkuInfo, Trace } from './types'
+  ProductRecord, QuoteCardData, Session, SkuInfo, SkuQuantity, Trace } from './types'
 import ProductDrawer from './components/ProductDrawer.vue'
 import ShoppingStage from './components/ShoppingStage.vue'
 import TraceDrawer from './components/TraceDrawer.vue'
@@ -28,6 +28,11 @@ const busy = computed(() => loading.value || submitting.value || !!activeControl
 const timeline = ref<HTMLElement>(), menu = ref<HTMLDialogElement>()
 const panel = ref<'preferences' | 'orders'>('preferences'), engineering = ref(false)
 const pending = computed(() => session.value?.pending_quote)
+const drillSku = ref('')
+watch(() => pending.value?.quote.quote_id, () => {
+  const items = pending.value?.items
+  if (items?.length && !items.some(i => i.sku_id === drillSku.value)) drillSku.value = items[0].sku_id
+})
 const listed = computed(() => session.value?.stage.shortlist.map(p => p.parent_asin) ?? [])
 function show(view: 'preferences' | 'orders') {
   panel.value = view
@@ -203,8 +208,34 @@ function selectSku(p: ProductRecord, sku: SkuInfo) {
   asin.value = null
   send('请为 ' + p.parent_asin + ' ' + sku.color + ' ' + sku.size + '（' + sku.sku_id + '）1 件出报价，使用可用的最优优惠券')
 }
-function requote({ quote: q }: QuoteCardData) {
-  send('请按最新价格重新询价，规格 ' + q.sku_id + '，数量 ' + q.quantity + (q.coupon_code ? '，使用 ' + q.coupon_code : ''))
+async function showQuote(items: SkuQuantity[]) {
+  const next = await bundleQuote(sessionId, items)
+  card.value = session.value!.pending_quote = next
+  diff.value = undefined
+}
+function generate(items: SkuQuantity[]) {
+  if (!busy.value) run(() => showQuote(items))
+}
+function substitute(skuId: string, product: ProductRecord) {
+  const original = card.value?.items
+  const old = original?.find(i => i.sku_id === skuId)
+  if (busy.value || !original || !old) return
+  run(async () => {
+    const asin = product.parent_asin
+    const { skus } = await getProductDetail(asin, false)
+    const eligible = skus.filter(s => s.stock >= old.quantity)
+    const sku = eligible.find(s => s.color === old.color && s.size === old.size)
+      ?? eligible.find(s => s.size === old.size) ?? eligible[0]
+    if (!sku) throw new Error('平替库存不足，请改选其他商品。')
+    const items = original.map(i => ({
+      sku_id: i.sku_id === skuId ? sku.sku_id : i.sku_id, quantity: i.quantity,
+    }))
+    await showQuote(items)
+    if (listed.value.includes(old.parent_asin)) {
+      const ids = listed.value.map(id => id === old.parent_asin ? asin : id)
+      Object.assign(session.value!.stage, await putShortlist(sessionId, ids))
+    }
+  })
 }
 async function closeQuote(committed: boolean) {
   if (!session.value) return
@@ -216,7 +247,7 @@ async function closeQuote(committed: boolean) {
   })
 }
 async function drill(mode: DriftMode) {
-  const sku_id = pending.value?.quote.sku_id ?? diff.value?.sku_id
+  const sku_id = pending.value ? drillSku.value : diff.value?.sku_id
   if (busy.value || !sku_id || (!pending.value && mode !== 'restock')) return
   await run(async () => { diff.value = await triggerDrift({ sku_id, mode }) })
 }
@@ -272,8 +303,18 @@ async function drill(mode: DriftMode) {
           <h2><Icon name="receipt"/>本会话已确认订单<span class="count">{{ session?.orders.length ?? 0 }}</span></h2>
           <p v-if="!session?.orders.length">暂无订单</p>
           <div v-for="order in session?.orders" :key="order.order_id" class="order">
-            <div class="row spread">{{ order.sku_id }} × {{ order.quantity }}<b>{{ usd(order.final_price_cents) }}</b></div>
-            <small>{{ order.order_id }}</small>
+            <strong>{{ order.item_count > 1 ? '合并订单' : '单品订单' }} · {{ order.quantity }} 件</strong>
+            <small> · {{ order.order_id }}</small>
+            <div v-for="item in order.items" :key="item.sku_id" class="receipt-line">
+              <div>{{ item.title_zh || item.title }}
+                <small>{{ item.color }} · {{ item.size }} × {{ item.quantity }}</small>
+              </div>
+              <b>{{ usd(item.line_subtotal_cents) }}</b>
+            </div>
+            <div class="row spread">{{ couponRule(order.coupon_title, order.coupon_code) }}
+              <span v-if="order.discount_cents">− {{ usd(order.discount_cents) }}</span>
+            </div>
+            <div class="row spread">实付总额<b class="price">{{ usd(order.final_price_cents) }}</b></div>
           </div>
         </section>
     </section>
@@ -286,7 +327,14 @@ async function drill(mode: DriftMode) {
       <TraceDrawer v-if="drawer" :trace="trace"/>
         <section class="panel drill">
           <h2><Icon name="flask"/>故障演练<span class="tag" :class="{ neutral: !pending }">{{ pending ? '可演练' : '等待报价' }}</span></h2>
-          <p>{{ pending ? 'SKU · ' + pending.quote.sku_id : '生成报价后，可模拟价格、库存或版本变化。' }}</p>
+          <label v-if="pending && pending.items.length > 1" class="row">演练商品
+            <select v-model="drillSku" :disabled="busy">
+              <option v-for="line in pending.items" :key="line.sku_id" :value="line.sku_id">
+                {{ line.product.title_zh || line.product.title }} · {{ line.color }} {{ line.size }}
+              </option>
+            </select>
+          </label>
+          <p v-else>{{ pending ? 'SKU · ' + pending.quote.sku_id : '生成报价后，可模拟价格、库存或版本变化。' }}</p>
           <div class="drills">
             <button v-for="(label, mode) in drills" :key="mode" :disabled="busy || (!pending && !(diff && mode === 'restock'))" @click="drill(mode)">
               <Icon :name="mode"/>{{ label }}
@@ -341,10 +389,10 @@ async function drill(mode: DriftMode) {
             <button v-else class="primary" :disabled="busy || !draft.trim() || !session"><Icon name="send"/>发送</button></div>
         </form>
       </section>
-      <ShoppingStage v-if="session" :key="session.session_id" :session="session" :card="card"
+      <ShoppingStage v-if="session" :key="session.session_id" :session="session" :card="card" :diff="diff"
         :rate="health?.usd_to_cny" :engineering="engineering" :busy="busy"
         @inspect="asin = $event" @list="toggleList" @replace="replace" @tab="setTab"
-        @submitting="submitting = $event" @closed="closeQuote" @send="send" @requote="requote"/>
+        @submitting="submitting = $event" @closed="closeQuote" @send="send" @generate="generate" @substitute="substitute"/>
       <section v-else class="panel empty">{{ loading ? '正在恢复会话…' : '暂时无法读取会话' }}</section>
     </div>
   </main>

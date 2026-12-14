@@ -1,23 +1,104 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { usd } from '../api'
-import type { CompareItem, QuoteCardData, Replacement, Session, Tab } from '../types'
+import { couponRule, getProductDetail, usd } from '../api'
+import type { CompareItem, DriftResult, ProductRecord, QuoteCardData, Replacement, Selection, Session, SkuQuantity, Tab } from '../types'
 import ProductCard from './ProductCard.vue'
 import QuoteCard from './QuoteCard.vue'
 
 const props = defineProps<{
-  session: Session; busy: boolean; engineering: boolean; rate?: number; card?: QuoteCardData
+  session: Session; busy: boolean; engineering: boolean; rate?: number; card?: QuoteCardData; diff?: DriftResult
 }>()
 const emit = defineEmits<{
   inspect: [asin: string]; list: [asin: string]; replace: [change: Replacement]; tab: [tab: Tab]
   send: [message: string]; submitting: [value: boolean]; closed: [committed: boolean]
-  requote: [card: QuoteCardData]
+  generate: [items: SkuQuantity[]]
+  substitute: [sku: string, product: ProductRecord]
 }>()
 const stage = computed(() => props.session.stage)
 const tab = computed(() => stage.value.active_tab)
 const report = computed(() => stage.value.compare_report)
 const bundle = computed(() => stage.value.bundle_estimate)
-const bill = computed(() => stage.value.shortlist_summary)
+const selections = ref<Record<string, Selection>>({})
+const failures = ref(new Set<string>())
+const loading = new Set<string>()
+const pricedList = computed(() => stage.value.shortlist.filter(p => p.price_usd != null))
+
+async function loadSkus(asin: string) {
+  if (loading.has(asin)) return
+  loading.add(asin)
+  failures.value.delete(asin)
+  try {
+    const { skus } = await getProductDetail(asin, false)
+    const old = selections.value[asin] ?? props.session.pending_quote?.items.find(i => i.parent_asin === asin)
+    const sku = skus.find(s => s.sku_id === old?.sku_id) ?? skus.find(s => s.stock) ?? skus[0]
+    selections.value[asin] = { skus, sku_id: sku.sku_id, quantity: old?.quantity ?? 1 }
+  } catch {
+    failures.value.add(asin)
+  } finally {
+    loading.delete(asin)
+  }
+}
+watch([tab, pricedList], () => {
+  if (tab.value === 'shortlist') {
+    for (const p of pricedList.value) if (!selections.value[p.parent_asin]) loadSkus(p.parent_asin)
+  }
+}, { immediate: true })
+watch(() => props.diff, diff => {
+  if (!diff) return
+  const sku = selections.value[diff.after.parent_asin]?.skus.find(s => s.sku_id === diff.sku_id)
+  if (sku) Object.assign(sku, diff.after)
+})
+watch(() => props.session.orders[0]?.order_id, () => {
+  for (const line of props.session.orders[0]?.items ?? []) {
+    if (selections.value[line.parent_asin]) loadSkus(line.parent_asin)
+  }
+})
+watch(() => props.card, card => {
+  for (const line of card?.items ?? []) {
+    const pick = selections.value[line.parent_asin]
+    if (pick) {
+      pick.sku_id = line.sku_id
+      pick.quantity = line.quantity
+      const sku = pick.skus.find(s => s.sku_id === line.sku_id)
+      if (sku) Object.assign(sku, line.sku)
+    }
+  }
+})
+const lines = computed(() => pricedList.value.map(p => {
+  const pick = selections.value[p.parent_asin]
+  const sku = pick?.skus.find(s => s.sku_id === pick.sku_id)
+  const quantity = pick?.quantity ?? 1
+  return { sku_id: pick?.sku_id ?? '', quantity, valid: !!sku && sku.stock >= quantity && !failures.value.has(p.parent_asin),
+    cents: (sku?.price_cents ?? Math.round(p.price_usd! * 100)) * quantity }
+}))
+const count = computed(() => lines.value.reduce((sum, i) => sum + i.quantity, 0))
+const ready = computed(() => count.value > 0 && lines.value.every(i => i.valid))
+// Recalculate locally as quantities or simulated prices change. The server rechecks the quote.
+const bill = computed(() => {
+  const summary = stage.value.shortlist_summary
+  if (lines.value.every((i, n) => i.quantity === 1 && i.cents === Math.round(pricedList.value[n].price_usd! * 100)))
+    return summary
+  const prices = lines.value.map(i => i.cents).sort((a, b) => b - a)
+  const subtotal = prices.reduce((sum, n) => sum + n, 0)
+  const coupons = props.session.active_coupons.map(c => ({ ...c })).sort((a, b) => b.discount_cents - a.discount_cents)
+  const best = coupons.find(c => c.min_spend_cents <= subtotal)
+  const discount = Math.min(best?.discount_cents ?? 0, subtotal)
+  const higher = props.session.active_coupons.find(c => c.min_spend_cents > subtotal && c.discount_cents > discount)
+  let savings = 0
+  for (const price of prices) {
+    const c = coupons.find(c => c.remaining_uses && price >= c.min_spend_cents)
+    if (c) { c.remaining_uses--; savings += Math.min(price, c.discount_cents) }
+  }
+  return { ...summary, subtotal_cents: subtotal, split_discount_cents: savings, split_final_cents: subtotal - savings,
+    bundle_discount_cents: discount, bundle_final_cents: subtotal - discount,
+    bundle_coupon_code: best?.coupon_code ?? null, bundle_coupon_title: best?.title ?? null,
+    next_coupon_title: higher?.title ?? null, next_coupon_code: higher?.coupon_code ?? null,
+    gap_cents: higher ? higher.min_spend_cents - subtotal : 0 }
+})
+const extra = computed(() => bill.value.bundle_discount_cents - bill.value.split_discount_cents)
+function generate(items: SkuQuantity[]) {
+  emit('generate', items.map(({ sku_id, quantity }) => ({ sku_id, quantity })))
+}
 const listed = computed(() => stage.value.shortlist.map(p => p.parent_asin))
 const exclude = computed(() => [...new Set([...listed.value, ...stage.value.products.map(p => p.parent_asin)])])
 const priced = ref(false), sort = ref('default'), selected = ref<string[]>([])
@@ -120,11 +201,11 @@ const steps = [
       <!-- Retain the local receipt or retry key while switching tabs. -->
       <div v-show="tab === 'shortlist'">
         <QuoteCard v-if="card" :key="card.quote.quote_id" :card="card" :rate="rate" :disabled="busy"
-          :engineering="engineering" :coupons="session.active_coupons"
+          :engineering="engineering"
           :current="session.pending_quote?.quote.quote_id === card.quote.quote_id"
-          @requote="emit('requote', $event)" @inspect-product="emit('inspect', $event)"
+          @drift="loadSkus" @requote="generate(card.items)" @inspect-product="emit('inspect', $event)"
           @submitting="emit('submitting', $event)" @confirmed="emit('closed', true)" @closed="emit('closed', $event)"
-          @pick-substitute="emit('send', '改选平替 ' + $event.parent_asin + '，请按原颜色、尺码和数量查询库存并重新报价')"/>
+          @pick-substitute="(sku, p) => emit('substitute', sku, p)"/>
         <div class="row spread list-head"><h3>我的清单 · {{ listed.length }} / 8</h3>
           <button class="link" @click="emit('tab', 'results')"><Icon name="plus"/>从推荐中添加</button>
         </div>
@@ -134,21 +215,27 @@ const steps = [
         <ProductCard v-for="p in visible" :key="p.parent_asin" :product="p" :session-id="session.session_id"
           :busy="busy" :shortlist="tab === 'shortlist'" :listed="listed.includes(p.parent_asin)" :full="listed.length >= 8"
           :selected="selected.includes(p.parent_asin)" :limit="selected.length >= 4" :exclude="exclude"
+          :selection="selections[p.parent_asin]" :load-failed="failures.has(p.parent_asin)"
+          @choose="selections[p.parent_asin] = $event" @reload="loadSkus(p.parent_asin)"
           @inspect="emit('inspect', p.parent_asin)" @toggle="toggle(p.parent_asin)"
           @list="emit('list', p.parent_asin)" @replace="emit('replace', $event)"/>
       </div>
       <section v-if="tab === 'shortlist' && (listed.length || bundle)" class="bill">
-        <h3>清单试算</h3>
-        <small v-if="bill.missing_price_count">{{ bill.missing_price_count }} 件暂无标价，未计入小计。</small>
+        <h3>清单试算与合并报价</h3>
+        <small v-if="bill.missing_price_count">{{ bill.missing_price_count }} 件暂无标价，不参与试算和报价。</small>
         <div class="breakdown">
           <div>商品小计<b>{{ usd(bill.subtotal_cents) }}</b></div>
-          <div>逐件下单预计可减<b>− {{ usd(bill.split_discount_cents) }}</b></div>
-          <div>分单预计合计<b class="price">{{ usd(bill.split_final_cents) }}</b></div>
+          <div>合并下单最优优惠<b>{{ couponRule(bill.bundle_coupon_title, bill.bundle_coupon_code) }}</b></div>
+          <div>合并预计实付<b class="price">{{ usd(bill.bundle_final_cents) }}
+            <small v-if="rate">≈ ¥{{ (bill.bundle_final_cents * rate / 100).toFixed(2) }}</small></b></div>
         </div>
-        <p v-if="bill.reference_threshold_cents != null && bill.reference_discount_cents != null">
-          整单满 ${{ bill.reference_threshold_cents / 100 }} 减 ${{ bill.reference_discount_cents / 100 }}
-          · {{ bill.gap_cents ? '还差 ' + usd(bill.gap_cents) : '已达参考门槛' }}（仅供参考）
-        </p>
+        <div class="row spread">
+          <p v-if="bill.gap_cents">再凑 {{ usd(bill.gap_cents) }} 可享 {{ couponRule(bill.next_coupon_title, bill.next_coupon_code) }}</p>
+          <span v-if="lines.length > 1" class="tag">{{ extra > 0 ? '比拆单多省 ' + usd(extra) :
+            extra < 0 ? '拆单预计多省 ' + usd(-extra) : '与拆单优惠相同' }}</span>
+        </div>
+        <button class="primary" :disabled="busy || !ready" @click="generate(lines)">生成合并报价（{{ count }} 件）</button>
+        <small>每单限用一张券。报价不预扣库存或券，确认时统一复核。</small>
         <details v-if="bundle">
           <summary>上次组合试算 · 仅作满减参考</summary>
           <button v-for="item in bundle.items" :key="item.parent_asin" class="bundle-item" @click="emit('inspect', item.parent_asin)">
@@ -158,7 +245,6 @@ const steps = [
           <p>组合小计 {{ usd(bundle.subtotal_cents) }} · 满减 {{ usd(bundle.discount_cents) }} · 参考合计 {{ usd(bundle.final_price_cents) }}</p>
           <p v-if="bundle.budget_usd != null">预算 ${{ bundle.budget_usd }} · {{ bundle.within_budget ? '已计价部分在预算内' : '超出预算' }}</p>
         </details>
-        <small>按目录价各 1 件试算，以选规格后的报价为准。当前支持逐件选规格报价，多件合并原子下单将在下一阶段上线。</small>
       </section>
     </div>
   </section>

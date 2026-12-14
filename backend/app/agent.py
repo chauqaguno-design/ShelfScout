@@ -145,7 +145,10 @@ def _final(content, grounded, trace, step):
         isinstance(t, str) and t.strip() and len(t) <= 24 for t in tips
     ):
         tips = []
-    unsupported = r"(合并|一起|同时|整套|多件|这[一两二三四五六七八九十\d]+件).*(报价|下单|结算)"
+    unsupported = (
+        r"(合并|一起|同时|整套|多件|这[一两二三四五六七八九十\d]+件).*(报价|下单|结算)"
+        r"|(一键|直接|帮我|替我|代我|代为|立即|马上).*(下单|购买|结算)|代下单|^(确认)?下单$"
+    )
     tips = [tip for tip in tips if not re.search(unsupported, re.sub(r"\s+", "", tip))]
     return data["reply"], ask if isinstance(ask, str) else None, products, tips
 

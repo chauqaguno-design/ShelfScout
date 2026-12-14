@@ -1,5 +1,5 @@
 import type {
-  Candidate, Replacement, Shortlist, SwapRequest, Tab,
+  Candidate, QuoteCardData, SkuQuantity, Replacement, Shortlist, SwapRequest, Tab,
   ChatEvent, ChatStreamRequest, CheckoutConfirmRequest, ConfirmOrderResult, DriftDrillRequest,
   DriftResult, Health, LLMUsage, PostCommitTimeout, Session,
   MemoryFact, PreferenceLedger, PreferencePatchRequest, ProductDetailResponse,
@@ -35,7 +35,10 @@ export const swap = (id: string, req: SwapRequest) =>
   request<{ candidates: Candidate[]; message: string }>(sessionPath(id) + '/swap', post(req))
 export const patchStage = (id: string, active_tab: Tab, replace?: Replacement) =>
   request<{ active_tab: Tab }>(sessionPath(id) + '/stage', { ...post({ active_tab, replace }), method: 'PATCH' })
-export const getProductDetail = (asin: string) => request<ProductDetailResponse>('/products/' + encodeURIComponent(asin))
+export const getProductDetail = (asin: string, translate = true) =>
+  request<ProductDetailResponse>('/products/' + encodeURIComponent(asin) + (translate ? '' : '?translate=false'))
+export const bundleQuote = (session_id: string, items: SkuQuantity[]) =>
+  request<QuoteCardData>('/checkout/bundle-quote', post({ session_id, items }))
 const memoryPath = (key: string) => '/memories/' + encodeURIComponent(key)
 export const listMemories = () => request<{ items: MemoryFact[] }>('/memories')
 export const saveMemory = (key: string, value: string) =>
@@ -96,6 +99,11 @@ export async function streamChat(
 }
 
 export const usd = (cents: number) => '$' + (cents / 100).toFixed(2)
+export function couponRule(title: string | null, code: string | null) {
+  if (!code) return '未使用优惠券'
+  const rule = title?.replace(/^满([\d.]+)减([\d.]+)$/, (_, min, off) => '满 $' + min + ' 减 $' + off)
+  return rule ? rule + ' · ' + code : code
+}
 export const cacheRate = (u: LLMUsage) =>
   (u.prompt_tokens ? 100 * u.cached_tokens / u.prompt_tokens : 0).toFixed(1) + '%'
 export const newId = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')

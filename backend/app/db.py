@@ -66,6 +66,102 @@ def connect_db(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+_CHECKOUT_HEADERS = {
+    "quote_snapshots": """
+        quote_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        sku_id TEXT REFERENCES skus(sku_id),
+        quantity INTEGER NOT NULL CHECK(quantity > 0),
+        unit_price_cents INTEGER,
+        sku_version INTEGER,
+        subtotal_cents INTEGER,
+        item_count INTEGER NOT NULL DEFAULT 1,
+        coupon_code TEXT,
+        discount_cents INTEGER NOT NULL DEFAULT 0,
+        final_price_cents INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    """,
+    "orders": """
+        order_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL,
+        quote_id TEXT NOT NULL REFERENCES quote_snapshots(quote_id),
+        sku_id TEXT REFERENCES skus(sku_id),
+        quantity INTEGER NOT NULL,
+        item_count INTEGER NOT NULL DEFAULT 1,
+        coupon_code TEXT,
+        subtotal_cents INTEGER NOT NULL,
+        discount_cents INTEGER NOT NULL,
+        final_price_cents INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'CONFIRMED',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    """,
+}
+
+
+def _init_checkout(conn: sqlite3.Connection) -> None:
+    # SQLite cannot relax NOT NULL in place. Keep child references pointing at the
+    # original names and check them before committing the replacement tables.
+    foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            migrated = False
+            for table, definition in _CHECKOUT_HEADERS.items():
+                conn.execute(f"CREATE TABLE IF NOT EXISTS {table} ({definition})")
+                columns = {r[1]: r[3] for r in conn.execute(f"PRAGMA table_info({table})")}
+                if not columns["sku_id"] and {"subtotal_cents", "item_count"} <= columns.keys():
+                    continue
+                migrated = True
+                conn.execute(f"CREATE TABLE {table}_new ({definition})")
+                names = list(columns)
+                values = names.copy()
+                if "subtotal_cents" not in columns:
+                    names.append("subtotal_cents")
+                    values.append("unit_price_cents * quantity" if table == "quote_snapshots"
+                                  else "final_price_cents + discount_cents")
+                conn.execute(
+                    f"INSERT INTO {table}_new(rowid, {','.join(names)}) "
+                    f"SELECT rowid, {','.join(values)} FROM {table}"
+                )
+                conn.execute(f"DROP TABLE {table}")
+                conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+
+            conn.execute("""CREATE TABLE IF NOT EXISTS quote_items (
+                quote_id TEXT NOT NULL REFERENCES quote_snapshots(quote_id) ON DELETE CASCADE,
+                line_index INTEGER NOT NULL,
+                sku_id TEXT NOT NULL REFERENCES skus(sku_id),
+                quantity INTEGER NOT NULL CHECK(quantity > 0),
+                unit_price_cents INTEGER NOT NULL,
+                sku_version INTEGER NOT NULL,
+                PRIMARY KEY(quote_id, sku_id)
+            )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS order_items (
+                order_id TEXT NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE,
+                line_index INTEGER NOT NULL,
+                sku_id TEXT NOT NULL REFERENCES skus(sku_id),
+                quantity INTEGER NOT NULL CHECK(quantity > 0),
+                unit_price_cents INTEGER NOT NULL,
+                PRIMARY KEY(order_id, sku_id)
+            )""")
+            if migrated:
+                conn.execute("""INSERT INTO quote_items
+                    SELECT quote_id, 0, sku_id, quantity, unit_price_cents, sku_version
+                    FROM quote_snapshots WHERE sku_id IS NOT NULL
+                    ON CONFLICT(quote_id, sku_id) DO NOTHING""")
+                conn.execute("""INSERT INTO order_items
+                    SELECT order_id, 0, sku_id, quantity, subtotal_cents / quantity
+                    FROM orders WHERE sku_id IS NOT NULL
+                    ON CONFLICT(order_id, sku_id) DO NOTHING""")
+                if conn.execute("PRAGMA foreign_key_check").fetchone():
+                    raise sqlite3.IntegrityError("Invalid foreign keys after checkout migration")
+    finally:
+        conn.execute(f"PRAGMA foreign_keys={foreign_keys}")
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -127,36 +223,6 @@ def init_db(conn: sqlite3.Connection) -> None:
             remaining_uses INTEGER NOT NULL DEFAULT 100 CHECK(remaining_uses >= 0)
         );
 
-        CREATE TABLE IF NOT EXISTS quote_snapshots (
-            quote_id TEXT PRIMARY KEY,
-            session_id TEXT NOT NULL,
-            sku_id TEXT NOT NULL REFERENCES skus(sku_id),
-            quantity INTEGER NOT NULL CHECK(quantity > 0),
-            unit_price_cents INTEGER NOT NULL,
-            sku_version INTEGER NOT NULL,
-            coupon_code TEXT,
-            discount_cents INTEGER NOT NULL DEFAULT 0,
-            final_price_cents INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'PENDING',
-            expires_at TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS orders (
-            order_id TEXT PRIMARY KEY,
-            idempotency_key TEXT NOT NULL UNIQUE,
-            session_id TEXT NOT NULL,
-            quote_id TEXT NOT NULL REFERENCES quote_snapshots(quote_id),
-            sku_id TEXT NOT NULL REFERENCES skus(sku_id),
-            quantity INTEGER NOT NULL,
-            coupon_code TEXT,
-            subtotal_cents INTEGER NOT NULL,
-            discount_cents INTEGER NOT NULL,
-            final_price_cents INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'CONFIRMED',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-
         CREATE TABLE IF NOT EXISTS user_memories (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
@@ -191,6 +257,7 @@ def init_db(conn: sqlite3.Connection) -> None:
     if "summary_zh" not in {r[1] for r in conn.execute("PRAGMA table_info(title_translations)")}:
         conn.execute("ALTER TABLE title_translations ADD COLUMN summary_zh TEXT")
     conn.commit()
+    _init_checkout(conn)
 
 
 def list_user_memories(conn) -> list[MemoryFact]:

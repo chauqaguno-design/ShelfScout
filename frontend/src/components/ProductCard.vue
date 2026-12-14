@@ -1,16 +1,25 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { swap } from '../api'
-import type { Candidate, ProductRecord, Replacement, SwapGoal, SwapRequest } from '../types'
+import type { Candidate, ProductRecord, Replacement, Selection, SwapGoal, SwapRequest } from '../types'
 
 const props = defineProps<{
   product: ProductRecord; sessionId: string; busy: boolean; shortlist: boolean
+  selection?: Selection; loadFailed?: boolean
   listed: boolean; full: boolean; selected: boolean; limit: boolean; exclude: string[]
 }>()
 const emit = defineEmits<{
+  choose: [selection: Selection]; reload: []
   inspect: []; toggle: []; list: []; replace: [change: Replacement]
 }>()
 const p = computed(() => props.product)
+const variant = computed(() => props.selection?.skus.find(s => s.sku_id === props.selection?.sku_id))
+const unitPrice = computed(() => props.shortlist && variant.value ? variant.value.price_cents / 100 : p.value.price_usd)
+function choose(sku_id: string, quantity: number) {
+  const skus = props.selection?.skus
+  const sku = skus?.find(s => s.sku_id === sku_id)
+  if (skus && sku) emit('choose', { skus, sku_id, quantity: Math.max(1, Math.min(5, sku.stock, quantity)) })
+}
 const brief = computed(() => {
   if (p.value.summary_zh) return p.value.summary_zh
   const text = p.value.categories.at(-1) || p.value.features[0]
@@ -52,16 +61,36 @@ function delta(n: number | null, money = false) {
       <button class="title-link" @click="emit('inspect')">{{ p.title_zh || p.title }}</button>
       <small>{{ p.store || '店铺未标注' }}</small>
     </div>
-    <b v-if="p.price_usd != null" class="price">${{ p.price_usd.toFixed(2) }}
-      <small v-if="p.price_cny != null">≈ ¥{{ p.price_cny.toFixed(2) }}</small>
+    <b v-if="unitPrice != null" class="price">${{ unitPrice.toFixed(2) }}
+      <small v-if="p.price_cny != null && unitPrice === p.price_usd">≈ ¥{{ p.price_cny.toFixed(2) }}</small>
     </b>
     <small v-else>暂无标价，不可下单</small>
     <small class="row"><Icon name="star"/>{{ p.average_rating ?? '暂无评分' }} · {{ p.rating_number }} 条评价
       <span v-if="p.rating_number > 0 && p.rating_number < 15" class="risk">⚠ 评价样本较少</span>
     </small>
     <p class="brief">{{ brief }}</p>
+    <template v-if="shortlist && p.price_usd != null">
+      <div v-if="selection" class="row variant">
+        <select :value="selection.sku_id" :disabled="busy" aria-label="模拟规格"
+          @change="choose(($event.target as HTMLSelectElement).value, selection.quantity)">
+          <option v-for="s in selection.skus" :key="s.sku_id" :value="s.sku_id" :disabled="!s.stock">
+            {{ s.color }} · {{ s.size }}（库存 {{ s.stock }}）
+          </option>
+        </select>
+        <div class="row stepper">
+          <button :disabled="busy || selection.quantity <= 1" aria-label="减少数量"
+            @click="choose(selection.sku_id, selection.quantity - 1)">−</button>
+          <b>{{ selection.quantity }}</b>
+          <button :disabled="busy || selection.quantity >= Math.min(5, variant?.stock ?? 0)" aria-label="增加数量"
+            @click="choose(selection.sku_id, selection.quantity + 1)">+</button>
+        </div>
+      </div>
+      <button v-if="loadFailed" @click="emit('reload')">规格加载失败，点击重试</button>
+      <small v-else-if="!selection">正在读取模拟规格…</small>
+      <small v-else-if="!variant || variant.stock < selection.quantity" class="danger">库存不足，请调整数量或改选规格。</small>
+    </template>
     <div class="row actions">
-      <button @click="emit('inspect')">{{ shortlist && p.price_usd != null ? '选规格询价' : '查看依据' }}</button>
+      <button @click="emit('inspect')">查看依据</button>
       <button v-if="!shortlist" :aria-pressed="selected" :disabled="busy || (!selected && limit)" @click="emit('toggle')">
         {{ selected ? '移出对比' : '加入对比' }}
       </button>
