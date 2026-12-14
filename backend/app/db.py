@@ -101,6 +101,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS title_translations (
             parent_asin TEXT PRIMARY KEY REFERENCES products(parent_asin) ON DELETE CASCADE,
             title_zh TEXT NOT NULL,
+            summary_zh TEXT,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -167,6 +168,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             session_id TEXT PRIMARY KEY,
             preferences_json TEXT NOT NULL,
             messages_json TEXT NOT NULL,
+            stage_json TEXT NOT NULL DEFAULT '{}',
             recent_asins_json TEXT NOT NULL DEFAULT '{}',
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
@@ -182,8 +184,12 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
         """
     )
-    if not any(row[1] == "recent_asins_json" for row in conn.execute("PRAGMA table_info(sessions)")):
-        conn.execute("ALTER TABLE sessions ADD COLUMN recent_asins_json TEXT NOT NULL DEFAULT '{}'")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    for column in ("recent_asins_json", "stage_json"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
+    if "summary_zh" not in {r[1] for r in conn.execute("PRAGMA table_info(title_translations)")}:
+        conn.execute("ALTER TABLE title_translations ADD COLUMN summary_zh TEXT")
     conn.commit()
 
 
@@ -209,6 +215,31 @@ def delete_user_memory(conn, key) -> bool:
 def clear_user_memories(conn) -> int:
     with conn:
         return conn.execute("DELETE FROM user_memories").rowcount
+
+
+def load_stage(conn, session_id: str) -> dict:
+    row = conn.execute("SELECT stage_json FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+    return {
+        "product_asins": [], "compare_report": None, "bundle_estimate": None,
+        "shortlist_asins": [], "active_tab": "results",
+        **(json.loads(row[0]) if row else {}),
+    }
+
+
+def save_stage(conn, session_id: str, stage: dict) -> None:
+    conn.execute(
+        """INSERT INTO sessions(session_id, preferences_json, messages_json, stage_json)
+           VALUES (?, '{}', '[]', ?) ON CONFLICT(session_id) DO UPDATE SET
+           stage_json=excluded.stage_json, updated_at=CURRENT_TIMESTAMP""",
+        (session_id, json.dumps(stage, ensure_ascii=False, separators=(",", ":"))),
+    )
+
+
+def clear_recommendations(conn, session_id: str) -> None:
+    # A preference change invalidates generated work, but keep the shopper's own picks.
+    stage = load_stage(conn, session_id)
+    save_stage(conn, session_id, {"shortlist_asins": stage["shortlist_asins"]})
+    save_recent_asins(conn, session_id, {})
 
 
 def load_recent_asins(conn, session_id) -> dict[str, list[str]]:
@@ -360,6 +391,7 @@ def row_to_product(row: sqlite3.Row, usd_to_cny: float = 7.25) -> ProductRecord:
         parent_asin=row["parent_asin"],
         title=row["title"],
         title_zh=title_zh,
+        summary_zh=(row["summary_zh"] or None) if "summary_zh" in row.keys() else None,
         price_usd=price_usd,
         price_cny=round(price_usd * usd_to_cny, 2) if price_usd is not None else None,
         store=row["store"],
@@ -379,7 +411,7 @@ def get_product(
 ) -> ProductRecord | None:
     row = conn.execute(
         """
-        SELECT p.*, t.title_zh
+        SELECT p.*, t.title_zh, t.summary_zh
         FROM products p
         LEFT JOIN title_translations t ON p.parent_asin = t.parent_asin
         WHERE p.parent_asin = ?

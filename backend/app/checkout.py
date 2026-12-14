@@ -5,15 +5,14 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from app.db import get_product, row_to_product
-from app.retrieval import search_products
+from app.db import get_product, load_session, row_to_product
 from app.schemas import (
     ConfirmOrderResult,
     CouponInfo,
     OrderRecord,
     ProductRecord,
     QuoteSnapshot,
-    SearchFilters,
+    PreferenceLedger,
     SkuInfo,
 )
 
@@ -32,23 +31,35 @@ def seed_default_coupons(conn):
         )
 
 
-def ensure_skus_for_product(conn, parent_asin) -> list[SkuInfo]:
-    row = conn.execute(
-        "SELECT price_usd FROM products WHERE parent_asin=?", (parent_asin,)
-    ).fetchone()
-    if not row:
-        raise ValueError("Product not found")
-    if row[0] is None:
-        raise ValueError("该商品缺少有效价格，暂不支持报价下单")
+def _variants(product: ProductRecord, category_aware: bool):
+    if not category_aware:
+        return [("BLK-M", "Black", "M"), ("BLK-L", "Black", "L"), ("GRY-M", "Grey", "M")]
+    # The Amazon department name is shared by shirts, bags and footwear.
+    categories = [c for c in product.categories if c.lower() != "clothing, shoes & jewelry"]
+    text = " ".join([*categories, product.title]).lower()
+    if re.search(r"shoe|boot|sneaker|sandal|loafer|heel|slipper|footwear", text):
+        return [("BLK-9", "黑色", "US 9"), ("BLK-10", "黑色", "US 10"), ("GRY-9", "灰色", "US 9")]
+    if re.search(r"bag|backpack|\bhat|\bcap|beanie|belt|wallet|purse|watch|jewelry|sunglass|"
+                 r"glove|scarf|luggage", text):
+        return [("BLK-STD", "黑色", "均码"), ("GRY-STD", "灰色", "均码"), ("KHK-STD", "卡其", "均码")]
+    return [("BLK-M", "黑色", "M"), ("BLK-L", "黑色", "L"), ("GRY-M", "灰色", "M")]
+
+
+def ensure_skus_for_product(conn, parent_asin, *, category_aware: bool = False) -> list[SkuInfo]:
     query = "SELECT * FROM skus WHERE parent_asin=? ORDER BY rowid"
     rows = conn.execute(query, (parent_asin,)).fetchall()
     if not rows:
-        variants = [("BLK-M", "Black", "M"), ("BLK-L", "Black", "L"), ("GRY-M", "Grey", "M")]
+        product = get_product(conn, parent_asin)
+        if not product:
+            raise ValueError("Product not found")
+        if product.price_usd is None:
+            raise ValueError("该商品缺少有效价格，暂不支持报价下单")
+        variants = _variants(product, category_aware)
         with conn:
             conn.executemany(
                 """INSERT INTO skus(sku_id, parent_asin, color, size, price_cents, stock)
                    VALUES (?, ?, ?, ?, ?, 5) ON CONFLICT(sku_id) DO NOTHING""",
-                [(f"{parent_asin}-{tag}", parent_asin, color, size, round(row[0] * 100))
+                [(f"{parent_asin}-{tag}", parent_asin, color, size, round(product.price_usd * 100))
                  for tag, color, size in variants],
             )
         rows = conn.execute(query, (parent_asin,)).fetchall()
@@ -59,6 +70,31 @@ def list_active_coupons(conn) -> list[CouponInfo]:
     rows = conn.execute("""SELECT * FROM coupons WHERE active=1 AND remaining_uses>=1
                            ORDER BY min_spend_cents, coupon_code""")
     return [CouponInfo(**dict(row)) for row in rows]
+
+
+def summarize_shortlist(conn, products):
+    prices = sorted((round(p.price_usd * 100) for p in products if p.price_usd is not None),
+                    reverse=True)
+    subtotal = sum(prices)
+    coupons = sorted(list_active_coupons(conn), key=lambda c: -c.discount_cents)
+    # Simulate separate orders without reserving or redeeming any coupon.
+    savings = 0
+    for price in prices:
+        for coupon in coupons:
+            if coupon.remaining_uses and price >= coupon.min_spend_cents:
+                savings += min(price, coupon.discount_cents)
+                coupon.remaining_uses -= 1
+                break
+    reference = next((c for c in coupons if c.coupon_code == "SAVE20"), None)
+    return {
+        "subtotal_cents": subtotal,
+        "missing_price_count": len(products) - len(prices),
+        "split_discount_cents": savings,
+        "split_final_cents": subtotal - savings,
+        "reference_threshold_cents": reference.min_spend_cents if reference else None,
+        "reference_discount_cents": reference.discount_cents if reference else None,
+        "gap_cents": max(0, reference.min_spend_cents - subtotal) if reference else None,
+    }
 
 
 def _sku(conn, sku_id):
@@ -119,43 +155,109 @@ def simulate_sku_drift(
         return _sku(conn, sku_id)
 
 
+def expire_pending_quotes(conn, session_id: str) -> int:
+    return conn.execute(
+        "UPDATE quote_snapshots SET status='EXPIRED' WHERE session_id=? AND status='PENDING'",
+        (session_id,),
+    ).rowcount
+
+
+def _gender(product: ProductRecord) -> str | None:
+    text = " ".join([product.title, *product.categories]).casefold()
+    markers = set(re.findall(r"\b(women|men|boy|girl)s?\b", text))
+    if "unisex" in text or len(markers) != 1:
+        return None
+    return markers.pop()
+
+
+def _keywords(title):
+    ignore = {"for", "the", "and", "with", "men", "women", "boy", "girl", "unisex",
+              "black", "white", "grey", "blue", "new", "size", "pack"}
+    return {word for w in re.findall("[a-z]{3,}", title.casefold())
+            if (word := w.removesuffix("s")) not in ignore}
+
+
 def find_substitutes(
-    conn, parent_asin, max_price_usd: float | None, *, limit: int = 2
+    conn, parent_asin, max_price_usd: float | None, *, limit: int = 2,
+    ledger: PreferenceLedger | None = None, goal=None, exclude_asins=(), usd_to_cny=7.25,
 ) -> list[ProductRecord]:
     source = get_product(conn, parent_asin)
     if not source or limit <= 0:
         return []
-    category = source.categories[-1] if source.categories else ""
-    words = [
-        w
-        for w in re.findall(r"[a-z0-9]{3,}", source.title.casefold())
-        if w not in {"for", "the", "and", "with", "men", "women", "mens", "womens", "black", "white"}
-    ][:8]
-    query = " ".join([category, *words]).strip()
-    if query:
-        resp = search_products(
-            conn,
-            SearchFilters(query=query, max_price_usd=max_price_usd, min_price_usd=0.01),
-            top_k=limit + 5,
-        )
-        matches = [item.product for item in resp.items if item.product.parent_asin != parent_asin]
-        if matches:
-            return matches[:limit]
-    clauses, params = [], [parent_asin, max_price_usd, max_price_usd]
-    if category:
-        clauses.append("json_extract(categories_json, '$[#-1]')=?")
-        params.append(category)
-    for word in words:
-        clauses.append("lower(title) LIKE ?")
-        params.append(f"%{word}%")
-    match_sql = f"AND ({' OR '.join(clauses)})" if clauses else ""
+    ledger = ledger or PreferenceLedger()
+    category = source.categories[-1] if source.categories else None
+    gender, words = _gender(source), _keywords(source.title)
+    excluded = {parent_asin, *exclude_asins}
+    clauses, params = ["p.price_usd > 0"], []
+    for clause, value in [
+        ("json_extract(p.categories_json, '$[#-1]') = ? COLLATE NOCASE", category),
+        ("p.price_usd <= ?", max_price_usd), ("p.price_usd <= ?", ledger.max_price_usd),
+        ("p.price_usd >= ?", ledger.min_price_usd), ("p.average_rating >= ?", ledger.min_rating),
+    ]:
+        if value is not None:
+            clauses.append(clause)
+            params.append(value)
+    if goal == "higher_rating":
+        clauses.append("p.average_rating > ?")
+        params.append(source.average_rating)
+    elif goal == "lower_price":
+        clauses.append("p.price_usd < ?")
+        params.append(source.price_usd)
     rows = conn.execute(
-        f"""SELECT * FROM products
-            WHERE parent_asin<>? AND price_usd IS NOT NULL AND (? IS NULL OR price_usd<=?) {match_sql}
-            ORDER BY abs(price_usd - coalesce(?, price_usd)), parent_asin LIMIT ?""",
-        (*params, max_price_usd, limit),
+        f"""SELECT p.*, t.title_zh, t.summary_zh FROM products p
+            LEFT JOIN title_translations t USING(parent_asin) WHERE {' AND '.join(clauses)}""",
+        params,
     )
-    return [row_to_product(row) for row in rows]
+    ranked = []
+    for row in rows:
+        if row["parent_asin"] in excluded:
+            continue
+        p = row_to_product(row, usd_to_cny)
+        if gender and _gender(p) not in (None, gender):
+            continue
+        overlap = len(words & _keywords(p.title))
+        if not category and not overlap:
+            continue
+        text = " ".join([p.title, p.store, *p.categories, *p.features, *p.description,
+                         str(p.details), row["raw_text"]]).casefold()
+        if any(term.strip().casefold() in text for term in ledger.excluded_terms if term.strip()):
+            continue
+        required = [ledger.category, *ledger.hard_constraints.values()]
+        if any(t and t.strip().casefold() not in text for t in required):
+            continue
+        rating = p.average_rating or 0
+        if goal == "higher_rating":
+            rank = (-rating, -p.rating_number, -overlap, p.price_usd)
+        else:
+            rank = (-overlap, p.price_usd, -rating, -p.rating_number)
+        ranked.append((rank, p.parent_asin, p))
+    return [p for _, _, p in sorted(ranked)[:limit]]
+
+
+def swap_candidates(conn, source, ledger, goal, exclude_asins, rate):
+    products = find_substitutes(
+        conn, source.parent_asin, None, ledger=ledger, limit=3, goal=goal,
+        exclude_asins=exclude_asins, usd_to_cny=rate,
+    )
+    kept = ["同类目 · " + source.categories[-1] if source.categories else "标题核心词匹配"]
+    if _gender(source):
+        kept.append("排除相反人群")
+    if ledger.excluded_terms:
+        kept.append("避开 " + "、".join(ledger.excluded_terms))
+    if ledger.max_price_usd is not None:
+        kept.append(f"不超过 ${ledger.max_price_usd:g}")
+    if ledger.min_price_usd is not None:
+        kept.append(f"至少 ${ledger.min_price_usd:g}")
+    if ledger.min_rating is not None:
+        kept.append(f"评分 ≥ {ledger.min_rating:g}")
+    kept.extend(ledger.hard_constraints.values())
+
+    def delta(new, old):
+        return round(new - old, 2) if new is not None and old is not None else None
+
+    return [dict(**p.model_dump(), price_delta_usd=delta(p.price_usd, source.price_usd),
+                 rating_delta=delta(p.average_rating, source.average_rating),
+                 preserved_constraints=kept) for p in products]
 
 
 def _reject(code):
@@ -244,7 +346,9 @@ def confirm_order(
 
     # Release the write lock before catalog search or simulated response loss.
     if drift:
-        alternatives = find_substitutes(conn, sku.parent_asin, q.unit_price_cents / 100)
+        alternatives = find_substitutes(
+            conn, sku.parent_asin, q.unit_price_cents / 100, ledger=load_session(conn, session_id)[0]
+        )
         return ConfirmOrderResult(
             ok=False, error_code=drift, substitutes=alternatives, current_sku=sku
         )

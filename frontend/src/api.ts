@@ -1,4 +1,5 @@
 import type {
+  Candidate, Replacement, Shortlist, SwapRequest, Tab,
   ChatEvent, ChatStreamRequest, CheckoutConfirmRequest, ConfirmOrderResult, DriftDrillRequest,
   DriftResult, Health, LLMUsage, PostCommitTimeout, Session,
   MemoryFact, PreferenceLedger, PreferencePatchRequest, ProductDetailResponse,
@@ -28,6 +29,12 @@ export async function getSession(sessionId: string) {
   }
   return state
 }
+export const putShortlist = (id: string, asins: string[]) =>
+  request<Shortlist>(sessionPath(id) + '/shortlist', { ...post({ asins }), method: 'PUT' })
+export const swap = (id: string, req: SwapRequest) =>
+  request<{ candidates: Candidate[]; message: string }>(sessionPath(id) + '/swap', post(req))
+export const patchStage = (id: string, active_tab: Tab, replace?: Replacement) =>
+  request<{ active_tab: Tab }>(sessionPath(id) + '/stage', { ...post({ active_tab, replace }), method: 'PATCH' })
 export const getProductDetail = (asin: string) => request<ProductDetailResponse>('/products/' + encodeURIComponent(asin))
 const memoryPath = (key: string) => '/memories/' + encodeURIComponent(key)
 export const listMemories = () => request<{ items: MemoryFact[] }>('/memories')
@@ -46,6 +53,10 @@ export function memoryCandidates(p?: PreferenceLedger) {
   if (!p) return facts
   if (p.max_price_usd != null && p.max_price_usd >= 1 && p.max_price_usd <= 5000) facts.typical_max_budget_usd = String(p.max_price_usd)
   if (p.hard_constraints.color) facts.preferred_color = p.hard_constraints.color
+  const { size, shoe_size, brand } = p.hard_constraints
+  if (/^(XS|S|M|L|XL)$/i.test(size)) facts.usual_size = size
+  if (shoe_size) facts.usual_shoe_size = shoe_size
+  if (brand) facts.preferred_brand = brand
   const material = /^(leather|wool|suede|fur|silk|polyester|nylon|cotton|linen|denim|canvas|真皮|皮革|牛皮|羊毛|麂皮|翻毛皮|皮草|毛皮|丝绸|真丝|涤纶|聚酯|尼龙|棉|纯棉)$/i
   for (const term of p.excluded_terms) if (material.test(term)) facts.excluded_material = term
   return facts

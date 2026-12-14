@@ -8,9 +8,9 @@ from time import perf_counter
 from typing import Any, Callable
 
 from app.cache import CacheStore
-from app.checkout import seed_default_coupons
+from app.checkout import expire_pending_quotes, seed_default_coupons
 from app.context import compact_messages_if_needed, prepare_turn, select_recent_turns
-from app.db import init_db, load_session, save_session, save_trace
+from app.db import clear_recommendations, init_db, load_session, save_session, save_trace
 from app.db import load_recent_asins, save_recent_asins, upsert_user_memory
 from app.llm import LLMClient
 from app.memory import explicit_exclusions, extract_explicit_memories, is_third_party_shopping
@@ -145,6 +145,8 @@ def _final(content, grounded, trace, step):
         isinstance(t, str) and t.strip() and len(t) <= 24 for t in tips
     ):
         tips = []
+    unsupported = r"(合并|一起|同时|整套|多件|这[一两二三四五六七八九十\d]+件).*(报价|下单|结算)"
+    tips = [tip for tip in tips if not re.search(unsupported, re.sub(r"\s+", "", tip))]
     return data["reply"], ask if isinstance(ask, str) else None, products, tips
 
 
@@ -157,6 +159,7 @@ class ShoppingLeadAgent:
         cache: CacheStore | None = None,
         max_steps: int = 6,
         usd_to_cny: float = 7.25,
+        category_skus: bool = False,
     ):
         self.conn = conn
         init_db(self.conn)
@@ -165,6 +168,12 @@ class ShoppingLeadAgent:
         self.cache = cache
         self.max_steps = max_steps
         self.usd_to_cny = usd_to_cny
+        self.category_skus = category_skus
+
+    def _invalidate(self, session_id):
+        with self.conn:
+            expire_pending_quotes(self.conn, session_id)
+            clear_recommendations(self.conn, session_id)
 
     def _load(self, session_id, key, index):
         if self.cache is not None and index > 1:
@@ -200,8 +209,11 @@ class ShoppingLeadAgent:
         step, rate = 0, self.usd_to_cny
         third_party = is_third_party_shopping(user_message)
         if exclusions := explicit_exclusions(user_message):
+            before_ledger = ledger.model_dump()
             execute_tool(self.conn, "update_preferences",
                          dict(revoke_terms=exclusions, exclude_terms=exclusions), ledger, compare=None)
+            if ledger.model_dump() != before_ledger:
+                self._invalidate(session_id)
         saved_memories = [upsert_user_memory(self.conn, k, v, source="explicit")
                           for k, v in extract_explicit_memories(user_message)]
         recent = load_recent_asins(self.conn, session_id)
@@ -288,8 +300,11 @@ class ShoppingLeadAgent:
                         loaded_skills=loaded,
                         session_id=session_id,
                         usd_to_cny=rate,
+                        category_skus=self.category_skus,
                     )
                     if call.name == "update_preferences" and ledger.model_dump() != before_ledger:
+                        self._invalidate(session_id)
+                        recent.clear()
                         grounded.clear()
                         report = pending_quote = bundle = None
                     elif call.name == "estimate_bundle" and "error" not in payload:

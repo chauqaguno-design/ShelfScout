@@ -120,6 +120,8 @@ TOOL_SCHEMAS: Final = tuple(
 
 def _update(ledger: PreferenceLedger, delta: _Delta) -> None:
     revoked = {term.strip().casefold() for term in delta.revoke_terms}
+    if ledger.category and ledger.category.strip().casefold() in revoked:
+        ledger.category = None
     ledger.hard_constraints = {
         k: v
         for k, v in ledger.hard_constraints.items()
@@ -226,6 +228,7 @@ def execute_tool(
     loaded_skills: set[str] | None = None,
     session_id: str | None = None,
     usd_to_cny: float = 7.25,
+    category_skus: bool = False,
 ) -> tuple[dict, list[ProductRecord]]:
     if name not in _CONTRACTS:
         return {"error": f"Unknown tool: {name}"}, []
@@ -246,7 +249,7 @@ def execute_tool(
         return _search(conn, ledger, request, usd_to_cny)
     if name == "list_skus_and_coupons":
         try:
-            skus = ensure_skus_for_product(conn, request.parent_asin)
+            skus = ensure_skus_for_product(conn, request.parent_asin, category_aware=category_skus)
         except ValueError as exc:
             return {"error": str(exc)}, []
         return {
@@ -273,7 +276,7 @@ def execute_tool(
         return estimate, [] if "error" in estimate else products
     if isinstance(request, _Compare):
         return compare(products, request.focus).model_dump(), products
-    data = products[0].model_dump(exclude={"title_zh"})
+    data = products[0].model_dump(exclude={"title_zh", "summary_zh"})
     sanitized = 0
     for key in ("features", "description"):
         data[key], dropped = sanitize_catalog_lines(data[key], limit=5, max_chars=400)

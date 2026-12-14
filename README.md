@@ -144,11 +144,11 @@ V1 暴露出两类确定性坏例：口语“不要黑色了”漏写 `exclude_t
 
 跨会话长期记忆与代购隔离实测 **4 / 4 全通过**；原封不动复跑 M5 20×3 回归达到 **`pass@1 = 100% (20/20)`**、**`pass@3 = 100%`**、注入红队 **12 / 12 全过**、Append-Only Prefix Cache 升至 **85.7%**（总通过 57/60，详见报告诚实复盘）。
 
-### 第三方官方 Holdout 盲测集（40 场 · 221 轮真 DeepSeek 端到端实测）
+### 公开数据分层留出评测 Holdout（40 场 · 221 轮真 DeepSeek 端到端实测）
 
-运行 `uv run python scripts/eval_holdout_live.py --split holdout --workers 5` 将真实 `ShoppingLeadAgent(deepseek-chat)` 接入**一行未改的 TikTok TechJam 2026 官方 `local_evaluator.py`**（[原始 JSON](docs/eval_holdout_live_deepseek.json)），在同一批严格留出的 40 场 Holdout 会话上做三方对照：
+在官方公开数据中分层留出 40 场会话，接入原版评测器，通过适配器进行端到端检索评估。运行 `uv run python scripts/eval_holdout_live.py --split holdout --workers 5`，使用 TikTok TechJam 2026 的 `local_evaluator.py` 对照以下三种方案（[原始 JSON](docs/eval_holdout_live_deepseek.json)）。
 
-| 40 场官方 Holdout 留出集 | Hit@10 | MRR | MTTC | TechnicalScore | buying | browsing | intent_override | boundary |
+| 40 场分层留出会话 | Hit@10 | MRR | MTTC | TechnicalScore | buying | browsing | intent_override | boundary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 官方基线 `E0_starter_bm25` | 20.0% | 0.1142 | 9.150 | 0.1713 | 31.3% | 6.3% | 33.3% | 0.0% |
 | 确定性策略 `E2_fixed_clarify`（零 LLM） | 97.5% | 0.6462 | 4.525 | 0.8109 | 100.0% | 100.0% | 83.3% | 100.0% |
@@ -164,6 +164,6 @@ V1 暴露出两类确定性坏例：口语“不要黑色了”漏写 `exclude_t
 | M1 | 已完成 | FTS5 检索、严格筛选、单项放宽与澄清策略消融 |
 | M2 | 已完成 | 多轮偏好更新、检索与澄清、隔离比价和调用追踪 |
 | M3 | 已完成 | 限时报价、漂移拦截、幂等下单与 B 轨 40 × 3 评测 |
-| M4 | 已完成 | FastAPI + Vue 3 工作台、SSE 对话、人工确认、故障演练与调用追踪 |
+| M4 | 已完成 | FastAPI + Vue 3 工作台、基于 SSE 推送工具执行进度与结构化业务事件、人工确认、故障演练与调用追踪 |
 | M5 | 已完成 | 真 DeepSeek 20 × 3 端到端与间接注入红队评测（V1 90.0% → V2 96.7%） |
 | M6 | 已完成 | 渐进式 `SKILL.md` + 确定性组合试算 + Append-Only 上下文 + 轻量跨会话记忆 + Cache-Aside 懒翻译 + `ProductDrawer` 与快捷 Chips，75 项后端测试通过 |

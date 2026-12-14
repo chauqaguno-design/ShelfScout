@@ -2,6 +2,7 @@ export interface ProductRecord {
   parent_asin: string
   title: string
   title_zh: string | null
+  summary_zh: string | null
   price_usd: number | null
   price_cny: number | null
   store: string
@@ -148,7 +149,32 @@ export interface Health {
   status: 'ok'; total_products: number; priced_products: number
   model: string; cache_backend: 'memory' | 'redis'; usd_to_cny: number
 }
+export type Tab = 'results' | 'compare' | 'shortlist'
+export type SwapGoal = 'higher_rating' | 'lower_price'
+export interface SwapRequest { parent_asin: string; goal: SwapGoal; exclude_asins: string[] }
+export interface Replacement extends SwapRequest { replacement_asin: string }
+export interface Candidate extends ProductRecord {
+  price_delta_usd: number | null
+  rating_delta: number | null
+  preserved_constraints: string[]
+}
+export interface Shortlist {
+  shortlist: ProductRecord[]
+  shortlist_summary: {
+    subtotal_cents: number; missing_price_count: number
+    split_discount_cents: number; split_final_cents: number
+    reference_threshold_cents: number | null; reference_discount_cents: number | null
+    gap_cents: number | null
+  }
+}
+export interface Stage extends Shortlist {
+  products: ProductRecord[]
+  compare_report: CompareReport | null
+  bundle_estimate: BundleEstimate | null
+  active_tab: Tab
+}
 export interface Session {
+  stage: Stage
   session_id: string
   preferences: PreferenceLedger
   memories: MemoryFact[]
@@ -161,10 +187,7 @@ export interface Session {
 export interface Message {
   role: 'user' | 'assistant'
   content: string
-  products?: ProductRecord[]
-  report?: CompareReport
-  card?: QuoteCardData
-  bundle?: BundleEstimate
+  update?: string
   skills?: string[]; suggestions?: string[]; saved?: MemoryFact[]
   error?: string; stopped?: boolean
 }

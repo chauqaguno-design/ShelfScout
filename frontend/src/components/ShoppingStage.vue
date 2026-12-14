@@ -1,0 +1,165 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { usd } from '../api'
+import type { CompareItem, QuoteCardData, Replacement, Session, Tab } from '../types'
+import ProductCard from './ProductCard.vue'
+import QuoteCard from './QuoteCard.vue'
+
+const props = defineProps<{
+  session: Session; busy: boolean; engineering: boolean; rate?: number; card?: QuoteCardData
+}>()
+const emit = defineEmits<{
+  inspect: [asin: string]; list: [asin: string]; replace: [change: Replacement]; tab: [tab: Tab]
+  send: [message: string]; submitting: [value: boolean]; closed: [committed: boolean]
+  requote: [card: QuoteCardData]
+}>()
+const stage = computed(() => props.session.stage)
+const tab = computed(() => stage.value.active_tab)
+const report = computed(() => stage.value.compare_report)
+const bundle = computed(() => stage.value.bundle_estimate)
+const bill = computed(() => stage.value.shortlist_summary)
+const listed = computed(() => stage.value.shortlist.map(p => p.parent_asin))
+const exclude = computed(() => [...new Set([...listed.value, ...stage.value.products.map(p => p.parent_asin)])])
+const priced = ref(false), sort = ref('default'), selected = ref<string[]>([])
+const pane = ref<HTMLElement>()
+watch([tab, () => stage.value.products, () => props.card], () => { pane.value?.scrollTo(0, 0) })
+watch(() => stage.value.products, () => { selected.value = [] })
+const visible = computed(() => {
+  if (tab.value === 'shortlist') return stage.value.shortlist
+  const items = stage.value.products.filter(p => !priced.value || p.price_usd != null)
+  if (sort.value === 'rating') items.sort((a, b) => (b.average_rating ?? -1) - (a.average_rating ?? -1))
+  if (sort.value === 'price') items.sort((a, b) => (a.price_usd ?? Infinity) - (b.price_usd ?? Infinity))
+  return items
+})
+function toggle(id: string) {
+  const ids = selected.value
+  if (ids.includes(id)) ids.splice(ids.indexOf(id), 1)
+  else if (ids.length < 4) ids.push(id)
+}
+const attributes = computed(() => new Set(report.value?.items.flatMap(item => Object.keys(item.attributes))))
+const price = (p: CompareItem) => parseFloat(p.price_display.replace(/^\$/, ''))
+const rating = (p: CompareItem) => parseFloat(p.rating_display)
+const lowest = computed(() => Math.min(...(report.value?.items.map(price).filter(Number.isFinite) ?? [])))
+const highest = computed(() => Math.max(...(report.value?.items.map(rating).filter(Number.isFinite) ?? [])))
+const steps = [
+  ['sliders', '说出预算、品类或避坑要求'],
+  ['eye', '查看中文依据、评分与风险提示'],
+  ['compare', '一键换款、横向对比并锁定报价'],
+]
+</script>
+
+<template>
+  <section class="panel stage" aria-label="购物舞台">
+    <nav aria-label="购物视图">
+      <button :aria-pressed="tab === 'results'" @click="emit('tab', 'results')">推荐结果（{{ stage.products.length }}）</button>
+      <button :aria-pressed="tab === 'compare'" @click="emit('tab', 'compare')">横向对比</button>
+      <button :aria-pressed="tab === 'shortlist'" @click="emit('tab', 'shortlist')">选购清单（{{ listed.length }}）<i v-if="session.pending_quote" aria-label="有待确认报价"/></button>
+    </nav>
+    <div ref="pane" class="stage-body">
+      <template v-if="tab === 'results'">
+        <div v-if="!stage.products.length" class="guide">
+          <div>
+            <h2>从需求到报价，只需三步</h2>
+            <ol>
+              <li v-for="([icon, label], index) in steps" :key="icon">
+                <b>0{{ index + 1 }}</b><i><Icon :name="icon"/></i>{{ label }}
+              </li>
+            </ol>
+          </div>
+          <div>
+            <h2><Icon name="ticket"/>可用优惠券</h2>
+            <div class="tickets">
+              <div v-for="c in session.active_coupons" :key="c.coupon_code" class="coupon">
+                <b>满 ${{ c.min_spend_cents / 100 }} 减 ${{ c.discount_cents / 100 }}</b>
+                <small>码 {{ c.coupon_code }}</small>
+              </div>
+            </div>
+            <p v-if="!session.active_coupons.length">暂无可用优惠券</p>
+            <small>每笔订单限用一张。商品来自 Amazon 历史目录，规格、库存与交易均为本地模拟。</small>
+          </div>
+        </div>
+        <div v-else class="row spread filters">
+          <label class="row"><input v-model="priced" type="checkbox">仅看有标价</label>
+          <select v-model="sort" aria-label="推荐排序">
+            <option value="default">综合推荐</option><option value="rating">评分从高到低</option><option value="price">价格从低到高</option>
+          </select>
+          <div v-if="selected.length" class="row selection">
+            已选 {{ selected.length }} / 4
+            <button class="primary" :disabled="busy || selected.length < 2" @click="emit('send', '请横向对比 ' + selected.join('、') + ' 的价格、材质和评分')">开始对比</button>
+            <button @click="selected = []">清空</button>
+          </div>
+        </div>
+        <p v-if="stage.products.length && !visible.length" class="empty">暂无有标价的商品，可取消筛选查看全部。</p>
+      </template>
+      <template v-if="tab === 'compare'">
+        <section v-if="report" class="report">
+          <strong>{{ report.summary }}</strong>
+          <div><table>
+            <thead><tr><th>横向对比</th><th v-for="p in report.items" :key="p.parent_asin">
+              <button class="title-link" @click="emit('inspect', p.parent_asin)">{{ p.title }}<Icon name="eye"/></button>
+            </th></tr></thead>
+            <tbody>
+              <tr><th>价格</th><td v-for="p in report.items" :key="p.parent_asin" :class="{ best: price(p) === lowest }">
+                {{ p.price_display }}<small v-if="price(p) === lowest">最低价</small>
+              </td></tr>
+              <tr><th>评分</th><td v-for="p in report.items" :key="p.parent_asin" :class="{ best: rating(p) === highest }">
+                {{ p.rating_display }}<small v-if="rating(p) === highest">最高评分</small>
+              </td></tr>
+              <tr v-for="key in attributes" :key="key"><th>{{ key }}</th><td v-for="p in report.items" :key="p.parent_asin">{{ p.attributes[key] || '未标注' }}</td></tr>
+              <tr><th>优点</th><td v-for="p in report.items" :key="p.parent_asin">{{ p.pros.join('、') || '—' }}</td></tr>
+              <tr><th>不足</th><td v-for="p in report.items" :key="p.parent_asin">{{ p.cons.join('、') || '—' }}</td></tr>
+            </tbody>
+          </table></div>
+          {{ report.recommendation }}<small>{{ report.missing_fields_note }}</small>
+        </section>
+        <div v-else class="empty"><Icon name="compare"/><h3>先挑几件感兴趣的商品</h3>
+          <p>在推荐结果中选择 2–4 件商品，就能对比价格、评分和材质。</p>
+          <button @click="emit('tab', 'results')">查看推荐</button>
+        </div>
+      </template>
+      <!-- Retain the local receipt or retry key while switching tabs. -->
+      <div v-show="tab === 'shortlist'">
+        <QuoteCard v-if="card" :key="card.quote.quote_id" :card="card" :rate="rate" :disabled="busy"
+          :engineering="engineering" :coupons="session.active_coupons"
+          :current="session.pending_quote?.quote.quote_id === card.quote.quote_id"
+          @requote="emit('requote', $event)" @inspect-product="emit('inspect', $event)"
+          @submitting="emit('submitting', $event)" @confirmed="emit('closed', true)" @closed="emit('closed', $event)"
+          @pick-substitute="emit('send', '改选平替 ' + $event.parent_asin + '，请按原颜色、尺码和数量查询库存并重新报价')"/>
+        <div class="row spread list-head"><h3>我的清单 · {{ listed.length }} / 8</h3>
+          <button class="link" @click="emit('tab', 'results')"><Icon name="plus"/>从推荐中添加</button>
+        </div>
+        <p v-if="!listed.length">点商品上的「加入清单」，就能在这里挑规格、看优惠。</p>
+      </div>
+      <div v-if="tab !== 'compare' && visible.length" class="products">
+        <ProductCard v-for="p in visible" :key="p.parent_asin" :product="p" :session-id="session.session_id"
+          :busy="busy" :shortlist="tab === 'shortlist'" :listed="listed.includes(p.parent_asin)" :full="listed.length >= 8"
+          :selected="selected.includes(p.parent_asin)" :limit="selected.length >= 4" :exclude="exclude"
+          @inspect="emit('inspect', p.parent_asin)" @toggle="toggle(p.parent_asin)"
+          @list="emit('list', p.parent_asin)" @replace="emit('replace', $event)"/>
+      </div>
+      <section v-if="tab === 'shortlist' && (listed.length || bundle)" class="bill">
+        <h3>清单试算</h3>
+        <small v-if="bill.missing_price_count">{{ bill.missing_price_count }} 件暂无标价，未计入小计。</small>
+        <div class="breakdown">
+          <div>商品小计<b>{{ usd(bill.subtotal_cents) }}</b></div>
+          <div>逐件下单预计可减<b>− {{ usd(bill.split_discount_cents) }}</b></div>
+          <div>分单预计合计<b class="price">{{ usd(bill.split_final_cents) }}</b></div>
+        </div>
+        <p v-if="bill.reference_threshold_cents != null && bill.reference_discount_cents != null">
+          整单满 ${{ bill.reference_threshold_cents / 100 }} 减 ${{ bill.reference_discount_cents / 100 }}
+          · {{ bill.gap_cents ? '还差 ' + usd(bill.gap_cents) : '已达参考门槛' }}（仅供参考）
+        </p>
+        <details v-if="bundle">
+          <summary>上次组合试算 · 仅作满减参考</summary>
+          <button v-for="item in bundle.items" :key="item.parent_asin" class="bundle-item" @click="emit('inspect', item.parent_asin)">
+            <span>{{ item.title_zh || item.title }}</span><b>{{ usd(item.price_cents) }}</b>
+          </button>
+          <small v-if="bundle.missing_price_asins.length">缺价未计入 · {{ bundle.missing_price_asins.join('、') }}</small>
+          <p>组合小计 {{ usd(bundle.subtotal_cents) }} · 满减 {{ usd(bundle.discount_cents) }} · 参考合计 {{ usd(bundle.final_price_cents) }}</p>
+          <p v-if="bundle.budget_usd != null">预算 ${{ bundle.budget_usd }} · {{ bundle.within_budget ? '已计价部分在预算内' : '超出预算' }}</p>
+        </details>
+        <small>按目录价各 1 件试算，以选规格后的报价为准。当前支持逐件选规格报价，多件合并原子下单将在下一阶段上线。</small>
+      </section>
+    </div>
+  </section>
+</template>

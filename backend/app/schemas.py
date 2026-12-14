@@ -8,6 +8,7 @@ class ProductRecord(BaseModel):
     parent_asin: str
     title: str
     title_zh: str | None = None
+    summary_zh: str | None = None
     price_usd: float | None = None
     price_cny: float | None = None
     store: str = ""

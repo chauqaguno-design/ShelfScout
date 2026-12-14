@@ -11,13 +11,14 @@ from weakref import WeakValueDictionary
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.agent import ShoppingLeadAgent
 from app.cache import CacheStore, InMemoryCache, RedisCache, build_cache
 from app.checkout import (
     SimulatedPostCommitTimeout, confirm_order, ensure_skus_for_product, list_active_coupons,
-    seed_default_coupons, simulate_sku_drift,
+    expire_pending_quotes, seed_default_coupons, simulate_sku_drift, summarize_shortlist,
+    swap_candidates,
 )
 from app.config import settings
 from app import db, memory
@@ -45,6 +46,25 @@ class PreferencePatchRequest(BaseModel):
     clear_min_price: bool = False
     clear_min_rating: bool = False
     clear_category: bool = False
+
+
+class ShortlistRequest(BaseModel):
+    asins: list[str] = Field(max_length=8)
+
+
+class SwapRequest(BaseModel):
+    parent_asin: str
+    goal: Literal["higher_rating", "lower_price"]
+    exclude_asins: list[str] = Field(default_factory=list)
+
+
+class Replacement(SwapRequest):
+    replacement_asin: str
+
+
+class StagePatch(BaseModel):
+    active_tab: Literal["results", "compare", "shortlist"]
+    replace: Replacement | None = None
 
 
 class CheckoutConfirmRequest(BaseModel):
@@ -79,6 +99,44 @@ def _enrich_quote(conn, quote: QuoteSnapshot, usd_to_cny: float) -> dict[str, An
     }
 
 
+def _products(conn, ids, rate):
+    return [p for asin in ids if (p := get_product(conn, asin, rate))]
+
+
+def _stage_view(conn, stage, rate):
+    shortlist = _products(conn, stage["shortlist_asins"], rate)
+    report = stage["compare_report"]
+    if report:
+        for item in report["items"]:
+            product = get_product(conn, item["parent_asin"], rate)
+            if product and product.title_zh:
+                item["title"] = product.title_zh
+    return {
+        "products": _products(conn, stage["product_asins"], rate),
+        "compare_report": report, "bundle_estimate": stage["bundle_estimate"],
+        "shortlist": shortlist, "shortlist_summary": summarize_shortlist(conn, shortlist),
+        "active_tab": stage["active_tab"],
+    }
+
+
+def _save_turn_stage(conn, result):
+    stage = db.load_stage(conn, result.session_id)
+    if result.products:
+        stage["product_asins"] = [p.parent_asin for p in result.products]
+        stage["active_tab"] = "results"
+    if result.compare_report:
+        stage["compare_report"] = result.compare_report.model_dump()
+        stage["active_tab"] = "compare"
+    if bundle := result.bundle_estimate:
+        stage["bundle_estimate"] = bundle.model_dump()
+        ids = [i.parent_asin for i in bundle.items] + bundle.missing_price_asins
+        stage["shortlist_asins"] = list(dict.fromkeys(stage["shortlist_asins"] + ids))[:8]
+    if result.pending_quote or result.bundle_estimate:
+        stage["active_tab"] = "shortlist"
+    with conn:
+        db.save_stage(conn, result.session_id, stage)
+
+
 def create_app(
     *,
     db_path: Path | None = None,
@@ -86,6 +144,7 @@ def create_app(
     translator_factory: Callable[[], Any] | None = None,
     cache: CacheStore | None = None,
     usd_to_cny: float | None = None,
+    category_skus: bool = False,
 ) -> FastAPI:
     path = (db_path or settings.database_path).resolve()
     rate = settings.usd_to_cny_rate if usd_to_cny is None else usd_to_cny
@@ -140,7 +199,9 @@ def create_app(
 
         def run():
             with session_lock(req.session_id), closing(connect_db(path)) as conn:
-                agent = ShoppingLeadAgent(conn, make_llm(), cache=cache, usd_to_cny=rate)
+                agent = ShoppingLeadAgent(
+                    conn, make_llm(), cache=cache, usd_to_cny=rate, category_skus=category_skus
+                )
                 result = agent.run_turn(req.session_id, req.message, on_event=enqueue)
                 quote = result.pending_quote
                 card = _enrich_quote(conn, quote, rate) if quote else None
@@ -149,14 +210,18 @@ def create_app(
                 products_to_show = list(result.products)
                 if card_product:
                     products_to_show.append(card_product)
-                products_to_show.extend(
-                    ProductRecord(parent_asin=item.parent_asin, title=item.title) for item in items
-                )
+                extra_ids = [item.parent_asin for item in items]
+                if result.bundle_estimate:
+                    extra_ids.extend(result.bundle_estimate.missing_price_asins)
+                if result.compare_report:
+                    extra_ids.extend(i.parent_asin for i in result.compare_report.items)
+                products_to_show.extend(_products(conn, dict.fromkeys(extra_ids), rate))
                 titles = ensure_titles_zh(conn, products_to_show, active_translator)
                 if card_product:
                     card["product"] = card_product.model_dump()
                 for item in items:
                     item.title_zh = titles.get(item.parent_asin)
+                _save_turn_stage(conn, result)
                 return result, card
 
         async def stream():
@@ -275,6 +340,7 @@ def create_app(
     def patch_preferences(session_id: str, req: PreferencePatchRequest):
         with session_lock(session_id), closing(connect_db(path)) as conn:
             ledger, history = load_session(conn, session_id)
+            before = ledger.model_dump()
             ledger.excluded_terms = [v for v in ledger.excluded_terms if v != req.remove_excluded]
             ledger.soft_preferences = [v for v in ledger.soft_preferences if v != req.remove_soft]
             ledger.hard_constraints.pop(req.remove_hard_key, None)
@@ -282,10 +348,75 @@ def create_app(
                 if getattr(req, "clear_" + field.removesuffix("_usd")):
                     setattr(ledger, field, None)
             with conn:
+                if ledger.model_dump() != before:
+                    expire_pending_quotes(conn, session_id)
+                    db.clear_recommendations(conn, session_id)
                 db.save_session(conn, session_id, ledger, history)
             with suppress(Exception):
                 cache.delete(f"shelfscout:session:{session_id}")
             return ledger
+
+    @api.put("/api/sessions/{session_id}/shortlist")
+    def shortlist(session_id: str, req: ShortlistRequest):
+        with session_lock(session_id), closing(connect_db(path)) as conn, conn:
+            ids = list(dict.fromkeys(req.asins))
+            products = _products(conn, ids, rate)
+            if len(products) != len(ids):
+                raise HTTPException(400, "清单中有不存在的商品")
+            stage = db.load_stage(conn, session_id)
+            stage["shortlist_asins"] = ids
+            db.save_stage(conn, session_id, stage)
+            return {"shortlist": products, "shortlist_summary": summarize_shortlist(conn, products)}
+
+    def candidates(conn, session_id, req):
+        source = get_product(conn, req.parent_asin, rate)
+        if not source:
+            raise HTTPException(404, "找不到原商品")
+        ledger, _ = load_session(conn, session_id)
+        return swap_candidates(conn, source, ledger, req.goal, req.exclude_asins, rate)
+
+    @api.post("/api/sessions/{session_id}/swap")
+    def swap(session_id: str, req: SwapRequest):
+        with closing(connect_db(path)) as conn:
+            items = candidates(conn, session_id, req)
+            if items and active_translator is not None:
+                recs = [ProductRecord(**{k: it[k] for k in ProductRecord.model_fields}) for it in items]
+                ensure_titles_zh(conn, recs, active_translator)
+                for it, rec in zip(items, recs):
+                    it["title_zh"], it["summary_zh"] = rec.title_zh, rec.summary_zh
+            return {"candidates": items,
+                    "message": "" if items else "当前条件下没有符合要求的同类替代款。"}
+
+    @api.patch("/api/sessions/{session_id}/stage")
+    def patch_stage(session_id: str, req: StagePatch):
+        with session_lock(session_id), closing(connect_db(path)) as conn, conn:
+            stage = db.load_stage(conn, session_id)
+            stage["active_tab"] = req.active_tab
+            if change := req.replace:
+                old, new = change.parent_asin, change.replacement_asin
+                ids = stage["product_asins"] + stage["shortlist_asins"]
+                if old not in ids or new not in {
+                    p["parent_asin"] for p in candidates(conn, session_id, change)
+                }:
+                    raise HTTPException(409, "商品或偏好已变化，请重新选择替代款")
+                for key in ("product_asins", "shortlist_asins"):
+                    stage[key] = list(dict.fromkeys(new if i == old else i for i in stage[key]))
+                for key in ("compare_report", "bundle_estimate"):
+                    if stage[key] and any(i["parent_asin"] == old for i in stage[key]["items"]):
+                        stage[key] = None
+                recent = db.load_recent_asins(conn, session_id)
+                recent["recent_search"] = stage["product_asins"]
+                if not stage["compare_report"]:
+                    recent.pop("recent_compare", None)
+                db.save_recent_asins(conn, session_id, recent)
+                conn.execute(
+                    """UPDATE quote_snapshots SET status='EXPIRED'
+                       WHERE session_id=? AND status='PENDING'
+                       AND sku_id IN (SELECT sku_id FROM skus WHERE parent_asin=?)""",
+                    (session_id, old),
+                )
+            db.save_stage(conn, session_id, stage)
+            return {"active_tab": stage["active_tab"]}
 
     @api.get("/api/sessions/{session_id}")
     def session(session_id: str):
@@ -313,6 +444,7 @@ def create_app(
             return {
                 "session_id": session_id, "preferences": ledger, "history": history,
                 "memories": [m.model_dump() for m in db.list_user_memories(conn)],
+                "stage": _stage_view(conn, db.load_stage(conn, session_id), rate),
                 "pending_quote": pending, "orders": [OrderRecord(**dict(o)) for o in orders],
                 "recent_traces": traces, "active_coupons": list_active_coupons(conn),
             }
@@ -322,10 +454,7 @@ def create_app(
         with session_lock(session_id), closing(connect_db(path)) as conn:
             with conn:
                 conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
-                conn.execute(
-                    """UPDATE quote_snapshots SET status='EXPIRED'
-                       WHERE session_id=? AND status='PENDING'""", (session_id,),
-                )
+                expire_pending_quotes(conn, session_id)
             with suppress(Exception):
                 cache.delete(f"shelfscout:session:{session_id}")
         return {"ok": True, "session_id": session_id}
@@ -337,7 +466,9 @@ def create_app(
             if not product:
                 raise HTTPException(404, "Product not found")
             ensure_titles_zh(conn, [product], active_translator)
-            skus = [] if product.price_usd is None else ensure_skus_for_product(conn, parent_asin)
+            skus = [] if product.price_usd is None else ensure_skus_for_product(
+                conn, parent_asin, category_aware=category_skus
+            )
             return {
                 "product": product.model_dump(), "skus": [s.model_dump() for s in skus],
                 "active_coupons": [c.model_dump() for c in list_active_coupons(conn)],
@@ -346,4 +477,4 @@ def create_app(
     return api
 
 
-app = create_app()
+app = create_app(category_skus=True)
