@@ -2,7 +2,7 @@ import type {
   Candidate, QuoteCardData, SkuQuantity, Replacement, Shortlist, SwapRequest, Tab,
   ChatEvent, ChatStreamRequest, CheckoutConfirmRequest, ConfirmOrderResult, DriftDrillRequest,
   DriftResult, Health, LLMUsage, PostCommitTimeout, Session,
-  MemoryFact, PreferenceLedger, PreferencePatchRequest, ProductDetailResponse,
+  MemoryFact, MemoryRevision, PreferenceLedger, PreferencePatchRequest, ProductDetailResponse,
 } from './types'
 
 function post(body: unknown): RequestInit {
@@ -41,6 +41,8 @@ export const bundleQuote = (session_id: string, items: SkuQuantity[]) =>
   request<QuoteCardData>('/checkout/bundle-quote', post({ session_id, items }))
 const memoryPath = (key: string) => '/memories/' + encodeURIComponent(key)
 export const listMemories = () => request<{ items: MemoryFact[] }>('/memories')
+export const memoryHistory = () => request<{ items: MemoryRevision[] }>('/memories/history')
+export const retractMemory = (key: string) => request<{ ok: true; key: string }>(memoryPath(key) + '/retract', post({}))
 export const saveMemory = (key: string, value: string) =>
   request<MemoryFact>(memoryPath(key), { ...post({ value }), method: 'PUT' })
 export const deleteMemory = (key: string) => request<{ ok: true; key: string }>(memoryPath(key), { method: 'DELETE' })

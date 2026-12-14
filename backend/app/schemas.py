@@ -100,12 +100,31 @@ class PreferenceLedger(BaseModel):
     revoked_history: list[str] = Field(default_factory=list)
 
 
-class SessionState(BaseModel):
+class SessionContext(BaseModel):
+    checkpoint: dict | None = None
+    boundary_facts: dict = Field(default_factory=dict)
+    last_recommended_asins: list[str] = Field(default_factory=list)
+    last_bundle_asins: list[str] = Field(default_factory=list)
+    last_bundle_final_cents: int | None = None
+
+    def clear_selection(self):
+        self.last_recommended_asins = []
+        self.last_bundle_asins = []
+        self.last_bundle_final_cents = None
+
+
+class SessionState(SessionContext):
+    turn: int = 0
+    third_party_context: SessionContext = Field(default_factory=SessionContext)
     ledger: PreferenceLedger = Field(default_factory=PreferenceLedger)
     messages: list[dict] = Field(default_factory=list)
     shopping_for: Literal["self", "third_party"] = "self"
     third_party_ledger: PreferenceLedger = Field(default_factory=PreferenceLedger)
     third_party_messages: list[dict] = Field(default_factory=list)
+
+    @property
+    def context(self) -> SessionContext:
+        return self.third_party_context if self.shopping_for == "third_party" else self
 
     @property
     def active(self):
@@ -232,6 +251,7 @@ class MemoryFact(BaseModel):
     value: str
     source: str = "explicit"
     updated_at: str = ""
+    revision_id: int | None = None
 
 
 class BundleItem(BaseModel):

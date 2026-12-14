@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import suppress
 from typing import Protocol
 
 
@@ -47,7 +48,13 @@ class RedisCache:
     def __init__(self, redis_url: str) -> None:
         import redis
 
-        self._client = redis.Redis.from_url(redis_url, decode_responses=True, socket_timeout=2.0)
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
+
+        self._client = redis.Redis.from_url(
+            redis_url, decode_responses=True, socket_timeout=1.0, socket_connect_timeout=1.0,
+            retry=Retry(NoBackoff(), 0),
+        )
 
     def get(self, key: str) -> str | None:
         val = self._client.get(key)
@@ -59,8 +66,8 @@ class RedisCache:
     def set_nx(self, key: str, value: str, ttl_seconds: int) -> bool:
         return bool(self._client.set(key, value, ex=max(1, ttl_seconds), nx=True))
 
-    def delete(self, key: str) -> None:
-        self._client.delete(key)
+    def delete(self, key: str, *others: str) -> None:
+        self._client.delete(key, *others)
 
 
 def build_cache(redis_url: str = "") -> CacheStore:
@@ -69,3 +76,22 @@ def build_cache(redis_url: str = "") -> CacheStore:
     cache = RedisCache(redis_url.strip())
     cache._client.ping()
     return cache
+
+
+def session_key(session_id):
+    return f"shelfscout:session:{session_id}"
+
+
+def invalidate_sessions(cache, conn, session_id=None):
+    """Personal defaults are shared by all sessions of the local shopper."""
+    if cache is None:
+        return
+    keys = [session_key(session_id)] if session_id is not None else [
+        session_key(row[0]) for row in conn.execute("SELECT session_id FROM sessions")
+    ]
+    with suppress(Exception):
+        if keys and isinstance(cache, RedisCache):
+            cache.delete(*keys)
+        else:
+            for key in keys:
+                cache.delete(key)

@@ -223,6 +223,7 @@ def _search(conn, ledger, request, rate, turn, event, retriever, reranker):
                 price_usd=p.price_usd,
                 price_cny=p.price_cny,
                 rating=p.average_rating,
+                category=p.categories[-1] if p.categories else None,
                 store=p.store,
                 top_2_features=top_features,
             )

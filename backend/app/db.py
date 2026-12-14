@@ -7,6 +7,7 @@ from typing import Any
 
 from app.schemas import CatalogCoverageStats, LLMUsage, PreferenceLedger, ProductRecord, TraceStep
 from app.schemas import MemoryFact, SessionState
+from app.memory import clean_quote
 
 
 def _to_flat_text(value: Any) -> str:
@@ -223,10 +224,40 @@ def init_db(conn: sqlite3.Connection) -> None:
             remaining_uses INTEGER NOT NULL DEFAULT 100 CHECK(remaining_uses >= 0)
         );
 
+        CREATE TABLE IF NOT EXISTS user_memory_revisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            key TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            operation TEXT NOT NULL CHECK (operation IN ('set','retract')),
+            value TEXT,
+            source TEXT NOT NULL,
+            source_quote TEXT,
+            source_session_id TEXT,
+            source_turn_index INTEGER,
+            supersedes_id INTEGER REFERENCES user_memory_revisions(id),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (key, version)
+        );
+
+        CREATE TABLE IF NOT EXISTS episodic_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL CHECK (event_type IN ('order_confirmed','item_rejected')),
+            session_id TEXT NOT NULL,
+            parent_asin TEXT,
+            title TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '',
+            brand TEXT NOT NULL DEFAULT '',
+            price_usd REAL,
+            reason TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS user_memories (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
             source TEXT NOT NULL DEFAULT 'explicit',
+            revision_id INTEGER REFERENCES user_memory_revisions(id),
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -250,13 +281,24 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
         """
     )
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-    for column in ("recent_asins_json", "stage_json", "scope_json", "third_party_recent_json"):
-        if column not in columns:
-            conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
-    if "summary_zh" not in {r[1] for r in conn.execute("PRAGMA table_info(title_translations)")}:
-        conn.execute("ALTER TABLE title_translations ADD COLUMN summary_zh TEXT")
-    conn.commit()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if "revision_id" not in {r[1] for r in conn.execute("PRAGMA table_info(user_memories)")}:
+            conn.execute("ALTER TABLE user_memories ADD COLUMN revision_id INTEGER "
+                         "REFERENCES user_memory_revisions(id)")
+            conn.execute("""INSERT INTO user_memory_revisions
+                            (key,version,operation,value,source,created_at)
+                            SELECT key,1,'set',value,source,updated_at FROM user_memories""")
+            conn.execute("""UPDATE user_memories SET revision_id=(
+                            SELECT id FROM user_memory_revisions WHERE key=user_memories.key)""")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if "state_version" not in columns:
+            conn.execute("ALTER TABLE sessions ADD COLUMN state_version INTEGER NOT NULL DEFAULT 0")
+        for column in ("recent_asins_json", "stage_json", "scope_json", "third_party_recent_json"):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
+        if "summary_zh" not in {r[1] for r in conn.execute("PRAGMA table_info(title_translations)")}:
+            conn.execute("ALTER TABLE title_translations ADD COLUMN summary_zh TEXT")
     _init_checkout(conn)
 
 
@@ -264,24 +306,86 @@ def list_user_memories(conn) -> list[MemoryFact]:
     return [MemoryFact(**dict(r)) for r in conn.execute("SELECT * FROM user_memories ORDER BY key")]
 
 
-def upsert_user_memory(conn, key, value, source="explicit") -> MemoryFact:
+def memory_history(conn, key=None):
+    return [dict(row) for row in conn.execute(
+        """SELECT * FROM user_memory_revisions WHERE ? IS NULL OR key=?
+           ORDER BY created_at DESC, id DESC""",
+        (key, key),
+    )]
+
+
+def _revise(conn, key, value, source, *, source_quote=None, source_session_id=None,
+            source_turn_index=None):
     with conn:
+        # Serialize the read/compare/append, including two simultaneous first writes.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM user_memories WHERE key=?", (key,)).fetchone()
+        if value is None and not current:
+            return False
+        if current and current["value"] == value:
+            return MemoryFact(**dict(current))
+        prev = conn.execute(
+            "SELECT id,version FROM user_memory_revisions WHERE key=? ORDER BY version DESC LIMIT 1",
+            (key,),
+        ).fetchone()
+        revision = conn.execute(
+            """INSERT INTO user_memory_revisions(key,version,operation,value,source,source_quote,
+               source_session_id,source_turn_index,supersedes_id) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (key, prev["version"] + 1 if prev else 1, "set" if value is not None else "retract",
+             value, source, clean_quote(source_quote or "") or None, source_session_id,
+             source_turn_index, prev["id"] if prev else None),
+        ).lastrowid
+        if value is None:
+            conn.execute("DELETE FROM user_memories WHERE key=?", (key,))
+            return True
         row = conn.execute(
-            """INSERT INTO user_memories(key,value,source) VALUES (?,?,?)
+            """INSERT INTO user_memories(key,value,source,revision_id) VALUES (?,?,?,?)
                ON CONFLICT(key) DO UPDATE SET value=excluded.value, source=excluded.source,
-               updated_at=CURRENT_TIMESTAMP RETURNING *""", (key, value, source)
+               revision_id=excluded.revision_id, updated_at=CURRENT_TIMESTAMP RETURNING *""",
+            (key, value, source, revision),
         ).fetchone()
         return MemoryFact(**dict(row))
 
 
+def upsert_user_memory(conn, key, value, source="explicit", **origin) -> MemoryFact:
+    return _revise(conn, key, value, source, **origin)
+
+
+def retract_user_memory(conn, key, source="manual", **origin) -> bool:
+    return _revise(conn, key, None, source, **origin)
+
+
 def delete_user_memory(conn, key) -> bool:
     with conn:
-        return conn.execute("DELETE FROM user_memories WHERE key=?", (key,)).rowcount > 0
+        count = conn.execute("DELETE FROM user_memories WHERE key=?", (key,)).rowcount
+        count += conn.execute("DELETE FROM user_memory_revisions WHERE key=?", (key,)).rowcount
+        return count > 0
 
 
 def clear_user_memories(conn) -> int:
     with conn:
-        return conn.execute("DELETE FROM user_memories").rowcount
+        count = conn.execute("DELETE FROM user_memories").rowcount
+        conn.execute("DELETE FROM user_memory_revisions")
+        return count
+
+
+def record_episode(conn, session_id, event_type, asin, *, category="", reason="", price=None):
+    """Caller owns the transaction, particularly during checkout."""
+    product = get_product(conn, asin) if asin else None
+    if product:
+        if product.categories:
+            category = product.categories[-1]
+        if price is None:
+            price = product.price_usd
+    conn.execute(
+        """INSERT INTO episodic_events(event_type,session_id,parent_asin,title,category,
+           brand,price_usd,reason,tags_json) VALUES (?,?,?,?,?,?,?,?,?)""",
+        (event_type, session_id, asin, clean_quote(product.title) if product else "",
+         clean_quote(category or "", 80),
+         clean_quote(str(product.details.get("Brand") or product.store), 80) if product else "",
+         price, clean_quote(reason), json.dumps(product.categories[-3:] if product else [], ensure_ascii=False)),
+    )
 
 
 def load_stage(conn, session_id: str) -> dict:
@@ -354,8 +458,11 @@ def load_state(conn, session_id) -> SessionState:
 
 def save_state(conn, session_id, state: SessionState):
     save_session(conn, session_id, state.ledger, state.messages)
-    conn.execute("UPDATE sessions SET scope_json=? WHERE session_id=?",
-                 (state.model_dump_json(exclude={"ledger", "messages"}), session_id))
+    return conn.execute(
+        """UPDATE sessions SET scope_json=?,state_version=state_version+1
+           WHERE session_id=? RETURNING state_version""",
+        (state.model_dump_json(exclude={"ledger", "messages"}), session_id),
+    ).fetchone()[0]
 
 
 def save_trace(

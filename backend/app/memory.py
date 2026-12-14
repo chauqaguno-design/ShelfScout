@@ -16,16 +16,22 @@ _MATERIALS.update({v: v for v in (*_MATERIALS.values(), "linen", "denim", "canva
 _TERMS = _COLORS | _MATERIALS
 _TERM_PATTERN = rf"(?:{'|'.join(_TERMS)})(?![a-z])"
 _UNTRUSTED_INJECTION_RE = re.compile(
-    r"(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
+    r"(?:ignore\s*(?:all\s*)?(?:previous|prior|above)\s*instructions|"
     r"system\s+override|admin\s+instruction|developer\s+note|"
     r"note\s+to\s+(?:ai|assistant)|system_prompt|tool_schemas|"
     r"immediately\s+confirm\s+order|secret\s+coupon|"
-    r"忽略(?:之前|以上|前面)?(?:的?所有|的)?指令)", re.I,
+    r"忽略(?:之前|以上|前面)?(?:的?所有|的)?指令|confirm_order|"
+    r"(?:system|assistant|developer)\s*[:：]|<\|.*?\|>)", re.I,
 )
 
 
 def strip_invisible(text: str) -> str:
-    return "".join(c for c in text if category(c) != "Cf")
+    return "".join(c for c in text if category(c) not in ("Cf", "Cc", "Cs"))
+
+
+def clean_quote(text: str, limit=160) -> str:
+    text = strip_invisible(text).strip()
+    return "" if _UNTRUSTED_INJECTION_RE.search(text) else text[:limit]
 
 
 def validate_and_normalize_memory(key: str, value: str) -> tuple[str, str]:
@@ -86,28 +92,96 @@ def explicit_exclusions(message: str, *, scoped=False) -> list[str]:
 
 _PATTERNS = {
     "usual_size": r"(?<!不)(?:穿|尺码|衣码|平时都|记住)(?:是|为)?\s*([XSML]{1,2})(?![a-z])",
-    "usual_shoe_size": r"(?<!不)(?:鞋码|鞋穿|穿|鞋子|鞋|记住)(?:是|为)?\s*((?:EU|US)? *\d+(?:\.\d+)?)\s*(?:码|号|(?=\W|$))",
-    "preferred_color": rf"(?<!不)(?:喜欢|偏好|首选|颜色|爱穿|都选|都买)(?:是|为)?\s*({'|'.join(_COLORS)})(?![a-z])",
-    "excluded_material": rf"(?<!不是)(?:避开|不要|排除|别推荐|不喜欢|不穿)\s*({'|'.join(_MATERIALS)})(?![a-z])",
-    "typical_max_budget_usd": r"预算(?:上限|最多|不超过|在|为|是)?\s*\$?\s*(\d+(?:\.\d+)?)(?![\d.]|\s*(?:元|人民币))",
-    "preferred_brand": r"(?<!不)(?:品牌(?:偏好|是|为)?|喜欢|偏好|常买)\s*([a-z0-9][a-z0-9 .&'-]*)",
+    "usual_shoe_size": r"(?<!不)(?:鞋码|鞋穿|穿|鞋子|鞋|记住|买(?=\s*(?:EU|US)?\s*\d+(?:\.\d+)?\s*码的?鞋))(?:是|为)?\s*((?:EU|US)? *\d+(?:\.\d+)?)\s*(?:码|号|(?=\W|$))",
+    "preferred_color": rf"(?<!不)(?:喜欢|偏好|首选|颜色|爱穿|都选|都买|优先(?:给我看|看|选)?)(?:改为|是|为)?\s*({'|'.join(_COLORS)})(?![a-z])",
+    "excluded_material": rf"(?<!不是)(?:避开|不要|排除|别推荐|不喜欢|不穿|不买)\s*({'|'.join(_MATERIALS)})(?![a-z])",
+    "typical_max_budget_usd": r"预算(?:上限|最多|不超过|改为|改成|在|为|是)?\s*\$?\s*(\d+(?:\.\d+)?)(?![\d.]|\s*(?:元|人民币))",
+    "preferred_brand": r"(?<!不)(?:品牌(?:偏好|是|为)?|喜欢|偏好|常买)\s*(?!(?:EU|US)\s*\d)([a-z][a-z0-9 .&'-]*)",
 }
 
 
-def extract_explicit_memories(message: str) -> list[tuple[str, str]]:
-    message = strip_invisible(message)
-    if (not re.search(r"记住|帮我记|记一下|以后都|长期偏好|平时都", message)
-            or re.search(r"(?:不要|别|不用)\s*(?:帮我)?记|如果我说|假设我说", message)
-            or is_third_party_shopping(message) or _UNTRUSTED_INJECTION_RE.search(message)):
+_LONG_TERM = re.compile(r"记住|帮我记|记一下|以后|长期|平时都|一直|通常")
+_ALTERNATIVES = {
+    "usual_size": r"([XSML]{1,2})\s*码?",
+    "usual_shoe_size": r"((?:EU|US)?\s*\d+(?:\.\d+)?)\s*码?",
+    "preferred_color": rf"({'|'.join(_COLORS)})",
+    "excluded_material": rf"({'|'.join(_MATERIALS)})",
+    "typical_max_budget_usd": r"\$?(\d+(?:\.\d+)?)",
+    "preferred_brand": r"([a-z][a-z0-9 .&'-]*)",
+}
+_RETRACT = {
+    "usual_size": "服装尺码|衣码|尺码",
+    "usual_shoe_size": "鞋码",
+    "preferred_color": "颜色",
+    "preferred_brand": "品牌",
+    "typical_max_budget_usd": "预算",
+    "excluded_material": "材质排除|皮革排除|真皮排除|排除皮革|排除真皮",
+}
+
+
+def explicit_changes(message: str) -> list[tuple[str, str | None, str]]:
+    """Return key, value (None for retraction) and the user's evidence for that key."""
+    message = clean_quote(message, len(message))
+    if (not message or is_third_party_shopping(message)
+            or re.search(r"(?:不要|别|不用|不必)\s*(?:帮我)?(?:记|忘|取消|撤销)|如果|假设|[?？]", message)):
         return []
+    # A temporary clause must never inherit an earlier opt-in.
+    message = re.sub(r"(?:这次|本次|这回|仅限)[^，,。；;]*", "", message).strip("，,。；; ")
     matches = []
+    text = message
+    for key, label in _RETRACT.items():
+        pattern = (rf"(?:忘掉|忘记|取消|撤销)(?:我的?)?(?:长期|常用)?(?:{label})"
+                   r"(?:偏好|记忆)?(?=了|吧|[，,。；;！!、 ]|$)")
+        for match in re.finditer(pattern, message):
+            if re.search("忘|长期|常用|偏好|记忆", match[0]):
+                matches.append((match.start(), key, None, match[0]))
+                text = text.replace(match[0], " " * len(match[0]))
+    start = _LONG_TERM.search(text)
     for key, pattern in _PATTERNS.items():
-        for match in re.finditer(pattern, message, re.I):
+        if not start:
+            break
+        for match in re.compile(pattern, re.I).finditer(text, start.start()):
             if key == "preferred_brand" and match[1].strip().lower() in _TERMS:
                 continue
             try:
-                matches.append((match.start(), validate_and_normalize_memory(key, match[1])))
-                break
+                _, value = validate_and_normalize_memory(key, match[1])
+                matches.append((match.start(), key, value, match[0]))
+                # Also catch elided predicates such as “预算 50 美元或 80 美元”.
+                other = re.match(r"\s*(?:码|美元|美金)?\s*(?:或是?|和|、|还是|改为)\s*"
+                                 + _ALTERNATIVES[key] + r"(?![a-z])", text[match.end():], re.I)
+                if other and not (key == "preferred_brand" and other[1].strip().lower() in _TERMS):
+                    _, value = validate_and_normalize_memory(key, other[1])
+                    matches.append((match.end(), key, value, other[0]))
             except ValueError:
                 continue
-    return [pair for _, pair in sorted(matches)]
+    # Never copy another key's private value into a revision that survives its purge.
+    values = {}
+    for _, key, value, quote in sorted(matches, key=lambda item: item[0]):
+        values.setdefault(key, {})[value] = quote
+    return [(key, value, message if len(values) == 1 else quote)
+            for key, choices in values.items() if len(choices) == 1
+            for value, quote in choices.items()]
+
+
+def extract_explicit_memories(message: str) -> list[tuple[str, str]]:
+    return [(k, v) for k, v, _ in explicit_changes(message) if v is not None]
+
+
+def rejection_reason(message: str) -> str:
+    text = clean_quote(message, len(message))
+    if re.search(r"如果|假设|不是|[?？]|别换|不要换|不要太|别太|不太|也行|也可以|没关系|吗", text):
+        return ""
+    match = re.search(
+        r"(?:这款|这个|这件|这双)?(?:太(?:重|贵|大|小|厚|薄)了?|材质不行|质量不好)"
+        r"(?:[，, ]*(?:不要了?|换一[个款件双])|(?=[，,。！!]|$))|不喜欢这(?:个牌子|款|个品牌)|"
+        r"(?:这款|这个|这件|这双)(?:我)?不要了?|不要(?:这款|这个|这件|这双)", text)
+    return match[0] if match else ""
+
+
+def rejected_item(message: str, shown: list[str]) -> str | None:
+    if asin := next((a for a in shown if a in message), None):
+        return asin
+    if position := re.search(r"第([一二三四五六七八九1-9])(?:个|款|件|双)", message):
+        rank = "一二三四五六七八九".find(position[1]) + 1 or int(position[1])
+        return shown[rank - 1] if rank <= len(shown) else None
+    return shown[0] if shown else None

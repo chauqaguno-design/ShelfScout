@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { bundleQuote, couponRule, getProductDetail, cacheRate, clearMemories, deleteMemory, getHealth, getSession, memoryCandidates, newId,
-  patchPreferences, patchStage, putShortlist, saveMemory, streamChat, triggerDrift, usd } from './api'
-import type { Replacement, Tab, DriftMode, DriftResult, Health, MemoryFact, Message, PreferencePatchRequest,
+  memoryHistory, patchPreferences, patchStage, putShortlist, retractMemory, saveMemory, streamChat, triggerDrift, usd } from './api'
+import type { Replacement, Tab, DriftMode, DriftResult, Health, MemoryFact, MemoryRevision, Message, PreferencePatchRequest,
   ProductRecord, QuoteCardData, Session, SkuInfo, SkuQuantity, Trace } from './types'
 import ProductDrawer from './components/ProductDrawer.vue'
 import ShoppingStage from './components/ShoppingStage.vue'
@@ -90,16 +90,29 @@ const tags = computed(() => {
   return chips
 })
 const eligible = computed(() => memoryCandidates(prefs.value))
+const revisions = ref<MemoryRevision[]>([]), historyOpen = ref(false)
+const loadHistory = async () => {
+  if (historyOpen.value) revisions.value = (await memoryHistory()).items
+}
+function toggleHistory(event: Event) {
+  historyOpen.value = (event.target as HTMLDetailsElement).open
+  if (historyOpen.value) run(loadHistory)
+  else revisions.value = []
+}
 function remember(fact: MemoryFact) {
   memories.value = [...memories.value.filter(m => m.key !== fact.key), fact]
 }
-const forget = (key?: string) => run(async () => {
-  if (key) await deleteMemory(key)
+const forget = (key?: string, purge = false) => run(async () => {
+  if (purge && !window.confirm('彻底删除' + (key ? labels[key] : '全部长期偏好') + '及其变更历史？此操作无法撤销。')) return
+  if (key) await (purge ? deleteMemory(key) : retractMemory(key))
   else await clearMemories()
   memories.value = key ? memories.value.filter(m => m.key !== key) : []
+  revisions.value = []
+  await loadHistory()
 })
 const saveDefaults = () => run(async () => {
   for (const [key, value] of Object.entries(eligible.value)) remember(await saveMemory(key, value))
+  await loadHistory()
 })
 const removeTag = (patch: PreferencePatchRequest) => run(async () => {
   await patchPreferences(sessionId, patch)
@@ -197,7 +210,10 @@ async function send(message: string) {
       // The server can flush all 24-character deltas in a single read.
       if (type === 'text_delta' && !document.hidden) await new Promise(resolve => setTimeout(resolve, 24))
     }, controller.signal)
-    if (myGen === turnGeneration) await refresh()
+    if (myGen === turnGeneration) {
+      await refresh()
+      await loadHistory()
+    }
   } catch (e) {
     if (myGen === turnGeneration && !controller.signal.aborted) reply.error = String(e)
   } finally {
@@ -291,13 +307,31 @@ async function drill(mode: DriftMode) {
           </div>
           <p v-else>对话中提到的品类、预算和偏好会显示在这里。</p>
           <button v-if="edited" class="link" :disabled="busy" @click="menu?.close(); send('请按当前会话的新条件重新搜索')"><Icon name="search"/>按新条件重搜</button>
-          <h3 class="row spread">长期记忆（跨会话）<button v-if="memories.length" class="link" :disabled="busy" @click="forget()">清空</button></h3>
-          <div v-if="memories.length" class="row">
-            <span v-for="m in memories" :key="m.key" class="tag neutral">{{ describe(m) }}
-              <button :disabled="busy" :aria-label="'删除' + describe(m)" @click="forget(m.key)"><Icon name="x"/></button>
-            </span>
+          <h3 class="row spread">长期记忆（跨会话）<button v-if="memories.length || revisions.length" class="link" :disabled="busy" @click="forget(undefined, true)">彻底清空</button></h3>
+          <div v-if="memories.length">
+            <div v-for="m in memories" :key="m.key" class="row spread">
+              <span class="tag neutral">{{ describe(m) }}</span>
+              <span>
+                <button class="link" :disabled="busy" @click="forget(m.key)">撤销偏好</button>
+                <button class="link" :disabled="busy" @click="forget(m.key, true)">彻底删除</button>
+              </span>
+            </div>
           </div>
           <p v-else>说「记住我平时穿 M 码」，下次购物时沿用。</p>
+          <details class="memory-history" @toggle="toggleHistory">
+            <summary>变更历史 / 冲突溯源</summary>
+            <p v-if="!revisions.length">{{ busy ? '正在读取…' : '暂无变更记录' }}</p>
+            <div v-for="r in revisions" :key="r.id">
+              <div class="row spread">
+                <strong>{{ labels[r.key] }} · {{ r.version > 1 ? 'v' + (r.version - 1) + ' → ' : '' }}v{{ r.version }}</strong>
+                <span>{{ r.operation === 'set' ? '设置为 ' + r.value : '撤销' }}</span>
+              </div>
+              <p v-if="r.source_quote">「{{ r.source_quote }}」</p>
+              <small>{{ r.created_at }} UTC · {{ r.source === 'manual' ? '手动操作' : '对话' }}</small>
+              <button v-if="r.operation === 'retract' && revisions.find(v => v.key === r.key)?.id === r.id"
+                class="link" :disabled="busy" @click="forget(r.key, true)">彻底删除此项历史</button>
+            </div>
+          </details>
         </section>
         <section v-else class="orders">
           <h2><Icon name="receipt"/>本会话已确认订单<span class="count">{{ session?.orders.length ?? 0 }}</span></h2>

@@ -134,6 +134,10 @@ export interface ConfirmOrderResult {
 }
 export interface ProductDetailResponse { product: ProductRecord; skus: SkuInfo[]; active_coupons: CouponInfo[] }
 export interface MemoryFact { key: string; value: string; source: string; updated_at: string }
+export interface MemoryRevision {
+  id: number; key: string; version: number; operation: 'set' | 'retract'
+  value: string | null; source: string; source_quote: string | null; created_at: string
+}
 export interface PreferencePatchRequest {
   remove_excluded?: string
   remove_hard_key?: string

@@ -193,6 +193,10 @@ body:has(.evidence[open]) { overflow: hidden }
 .drill .notice { width: 100% }
 .menu { width: min(460px, 100%) }
 .menu .evidence-head { padding-top: 8px }
+.memory-history { margin-top: 16px; font-size: 13px; overflow-wrap: anywhere }
+.memory-history > div { padding: 10px 0; border-bottom: 1px solid var(--line) }
+.memory-history p { margin: 5px 0 }
+.memory-history small { color: #64748b }
 .pending { margin: 8px 22px; background: #fffaeb; color: #934d0d; border-color: #f6d598 }
 .synced { margin-top: 10px }
 

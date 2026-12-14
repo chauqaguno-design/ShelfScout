@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from app.constraints import normalize, validate_candidate
-from app.db import get_product, load_state, row_to_product
+from app.db import get_product, load_state, record_episode, row_to_product
 from app.preferences import active_preferences, filters_for, item_preferences
 from app.schemas import (
     SearchFilters,
@@ -497,6 +497,9 @@ def confirm_order(
             )
             if inserted.rowcount != q.item_count:
                 raise sqlite3.IntegrityError("Incomplete order items")
+            for item in q.items:
+                record_episode(conn, session_id, "order_confirmed", item.parent_asin,
+                               price=item.unit_price_cents / 100)
             order = order_from_row(conn, row)
 
     # Release the write lock before catalog search or simulated response loss.

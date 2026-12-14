@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from contextlib import closing, suppress
+from contextlib import closing
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Literal
@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.agent import ShoppingLeadAgent
 from app.dense import DenseCatalogIndex, OnnxCrossEncoder, OnnxEmbedder
-from app.cache import CacheStore, InMemoryCache, RedisCache, build_cache
+from app.cache import CacheStore, InMemoryCache, RedisCache, build_cache, invalidate_sessions
 from app.checkout import (
     SimulatedPostCommitTimeout, confirm_order, ensure_skus_for_product, list_active_coupons,
     expire_pending_quotes, seed_default_coupons, simulate_sku_drift, summarize_shortlist,
@@ -369,6 +369,23 @@ def create_app(
         with closing(connect_db(path)) as conn:
             return {"items": [m.model_dump() for m in db.list_user_memories(conn)]}
 
+    @api.get("/api/memories/history")
+    def history(key: str | None = None):
+        with closing(connect_db(path)) as conn:
+            return {"items": db.memory_history(conn, key)}
+
+    @api.get("/api/episodic")
+    def episodic():
+        with closing(connect_db(path)) as conn:
+            rows = conn.execute("SELECT * FROM episodic_events ORDER BY event_id DESC")
+            return {"items": [dict(row) for row in rows]}
+
+    @api.delete("/api/episodic/{event_id}")
+    def delete_episode(event_id: int):
+        with closing(connect_db(path)) as conn, conn:
+            conn.execute("DELETE FROM episodic_events WHERE event_id=?", (event_id,))
+            return {"ok": True, "event_id": event_id}
+
     @api.put("/api/memories/{key}")
     def put_memory(key: str, req: MemoryUpsertRequest):
         try:
@@ -376,18 +393,32 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         with closing(connect_db(path)) as conn:
-            return db.upsert_user_memory(conn, key, value, req.source)
+            fact = db.upsert_user_memory(conn, key, value, req.source)
+            invalidate_sessions(cache, conn)
+            return fact
+
+    @api.post("/api/memories/{key}/retract")
+    def retract_memory(key: str):
+        with closing(connect_db(path)) as conn:
+            db.retract_user_memory(conn, key)
+            invalidate_sessions(cache, conn)
+            return {"ok": True, "key": key}
 
     @api.delete("/api/memories/{key}")
-    def delete_memory(key: str):
+    def delete_memory(key: str, purge: bool = True, mode: Literal["purge", "retract"] | None = None):
+        if mode == "retract" or (mode is None and not purge):
+            return retract_memory(key)
         with closing(connect_db(path)) as conn:
             db.delete_user_memory(conn, key)
+            invalidate_sessions(cache, conn)
             return {"ok": True, "key": key}
 
     @api.delete("/api/memories")
     def clear_memories():
         with closing(connect_db(path)) as conn:
-            return {"ok": True, "deleted": db.clear_user_memories(conn)}
+            count = db.clear_user_memories(conn)
+            invalidate_sessions(cache, conn)
+            return {"ok": True, "deleted": count}
 
     @api.patch("/api/sessions/{session_id}/preferences")
     def patch_preferences(session_id: str, req: PreferencePatchRequest):
@@ -413,11 +444,11 @@ def create_app(
                     setattr(ledger, field, None)
             with conn:
                 if ledger.model_dump() != before:
+                    state.context.clear_selection()
                     expire_pending_quotes(conn, session_id)
                     db.clear_recommendations(conn, session_id, state.shopping_for == "third_party")
                 db.save_state(conn, session_id, state)
-            with suppress(Exception):
-                cache.delete(f"shelfscout:session:{session_id}")
+            invalidate_sessions(cache, conn, session_id)
             return ledger
 
     @api.put("/api/sessions/{session_id}/shortlist")
@@ -468,7 +499,14 @@ def create_app(
                 for key in ("compare_report", "bundle_estimate"):
                     if stage[key] and any(i["parent_asin"] == old for i in stage[key]["items"]):
                         stage[key] = None
-                third_party = load_state(conn, session_id).shopping_for == "third_party"
+                state = load_state(conn, session_id)
+                third_party = state.shopping_for == "third_party"
+                if old in state.context.last_bundle_asins:
+                    state.context.last_bundle_asins = []
+                    state.context.last_bundle_final_cents = None
+                state.context.last_recommended_asins = stage["product_asins"]
+                db.save_state(conn, session_id, state)
+                invalidate_sessions(cache, conn, session_id)
                 recent = db.load_recent_asins(conn, session_id, third_party)
                 recent["recent_search"] = stage["product_asins"]
                 if not stage["compare_report"]:
@@ -524,8 +562,7 @@ def create_app(
             with conn:
                 conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
                 expire_pending_quotes(conn, session_id)
-            with suppress(Exception):
-                cache.delete(f"shelfscout:session:{session_id}")
+            invalidate_sessions(cache, conn, session_id)
         return {"ok": True, "session_id": session_id}
 
     @api.get("/api/products/{parent_asin}")

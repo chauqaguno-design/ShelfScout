@@ -7,15 +7,19 @@ from contextlib import suppress
 from time import perf_counter
 from typing import Any, Callable
 
-from app.cache import CacheStore
+from app.cache import CacheStore, invalidate_sessions, session_key
 from app.checkout import expire_pending_quotes, seed_default_coupons
-from app.context import compact_messages_if_needed, prepare_turn, select_recent_turns
+from app.context import (
+    append_turn, compact_messages_if_needed, compact_tool_payload, epoch_prefix, prepare_turn,
+)
 from app.constraints import validate_candidate, record_rejection
 from app.db import clear_recommendations, init_db, load_state, save_state, save_trace
-from app.db import list_user_memories, get_product
+from app.db import list_user_memories, get_product, record_episode, retract_user_memory
 from app.db import load_recent_asins, save_recent_asins, upsert_user_memory
 from app.llm import LLMClient
-from app.memory import extract_explicit_memories, is_third_party_shopping, is_self_shopping_return
+from app.memory import (
+    explicit_changes, is_third_party_shopping, is_self_shopping_return, rejected_item, rejection_reason,
+)
 from app.preferences import TurnConstraints, filters_for, sync_user
 from app.schemas import (
     AgentTurnResult,
@@ -27,6 +31,7 @@ from app.schemas import (
     QuoteSnapshot,
     TraceStep,
     SessionState,
+    SessionContext,
 )
 from app.skills import skill_index_prompt
 from app.tools import MISSING, TOOL_SCHEMAS, execute_tool, sanitize_catalog_lines
@@ -124,10 +129,12 @@ def run_compare_subagent(
     return report, response.usage
 
 
-def _tool_content(payload: dict) -> str:
+def _tool_content(payload: dict, name=None) -> str:
     text = _json(payload)
     if len(text) <= 12000 or "relaxation_options" in payload:
         return text
+    if compact := compact_tool_payload(name, payload):
+        return compact
     # Keep JSON parseable and preserve identifiers when catalog text is very long.
     ids = [i["parent_asin"] for i in payload.get("items", [payload]) if "parent_asin" in i]
     return _json({"truncated": True, "parent_asins": ids, "preview": text[:5000]})
@@ -300,11 +307,12 @@ class ShoppingLeadAgent:
             expire_pending_quotes(self.conn, session_id)
             clear_recommendations(self.conn, session_id, third_party)
 
-    def _load(self, session_id, key, index):
-        if self.cache is not None and index > 1:
+    def _load(self, session_id, key, index, version):
+        if self.cache is not None and index > 1 and version is not None:
             with suppress(Exception):  # A cache outage must not block SQLite.
                 cached = json.loads(self.cache.get(key))
-                if cached["turn"] == index - 1 and "ledger" in cached and "messages" in cached:
+                if (cached["turn"] == index - 1 and cached["state_version"] == version
+                        and SessionState.model_fields.keys() <= cached.keys()):
                     return SessionState.model_validate(cached)
         return load_state(self.conn, session_id)
 
@@ -324,40 +332,57 @@ class ShoppingLeadAgent:
                 preferences=PreferenceLedger(),
                 usage=LLMUsage(),
             )
-        key = f"shelfscout:session:{session_id}"
+        key = session_key(session_id)
         last = self.conn.execute(
-            "SELECT turn_index FROM traces WHERE session_id=? ORDER BY trace_id DESC LIMIT 1",
+            """SELECT turn_index,state_version FROM traces LEFT JOIN sessions USING(session_id)
+               WHERE session_id=? ORDER BY trace_id DESC LIMIT 1""",
             (session_id,),
         ).fetchone()
         index = last[0] + 1 if last else 1
-        state = self._load(session_id, key, index)
+        state = self._load(session_id, key, index, last[1] if last else None)
         step, rate = 0, self.usd_to_cny
         old_scope = state.shopping_for
-        if is_self_shopping_return(user_message):
-            state.shopping_for = "self"
-        elif is_third_party_shopping(user_message):
+        if is_third_party_shopping(user_message):
             state.shopping_for = "third_party"
+        elif is_self_shopping_return(user_message):
+            state.shopping_for = "self"
         third_party = state.shopping_for == "third_party"
         switched = old_scope != state.shopping_for
         if switched and third_party:
             state.third_party_ledger = PreferenceLedger()
             state.third_party_messages.clear()
+            state.third_party_context = SessionContext()
         ledger, history = state.active
-        saved_memories = [] if third_party else [
-            upsert_user_memory(self.conn, k, v, source="explicit")
-            for k, v in extract_explicit_memories(user_message)]
+        ctx = state.context
+        changes = [] if third_party else explicit_changes(user_message)
+        saved_memories = []
+        for k, v, quote in changes:
+            origin = dict(source="explicit", source_quote=quote, source_session_id=session_id,
+                          source_turn_index=index)
+            if v is None:
+                retract_user_memory(self.conn, k, **origin)
+            else:
+                saved_memories.append(upsert_user_memory(self.conn, k, v, **origin))
+        if changes:
+            invalidate_sessions(self.cache, self.conn)
+        reason = "" if third_party else rejection_reason(user_message)
+        rejected_asin = rejected_item(user_message, ctx.last_recommended_asins) if reason else None
+        rejected_category = ledger.category
         memories = [] if third_party else list_user_memories(self.conn)
         turn = TurnConstraints(state.shopping_for, {m.key: m.value for m in memories})
         before = ledger.model_dump()
-        sync_user(ledger, user_message, turn.memories, memory_only=bool(saved_memories))
+        sync_user(ledger, user_message, turn.memories, memory_only=bool(changes))
+        rejected_category = rejected_category or ledger.category
         changed = before != ledger.model_dump()
         recent = load_recent_asins(self.conn, session_id, third_party)
         if switched or changed:
             self._invalidate(session_id, third_party)
             if changed or third_party:
                 recent.clear()
+                ctx.clear_selection()
         frozen, grounded = prepare_turn(
-            self.conn, session_id, user_message, ledger, recent, rate, third_party, history, memories
+            self.conn, session_id, user_message, ledger, recent, rate, third_party, history,
+            memories, ctx,
         )
         check.args = {"shopping_for": state.shopping_for}
         for name, items in (("preference_sync", changed), ("memory_saved", saved_memories),
@@ -365,8 +390,7 @@ class ShoppingLeadAgent:
             if items:
                 trace.append(TraceStep(step=0, kind="precheck", name=name))
         check.duration_ms = round((perf_counter() - start) * 1000)
-        previous = select_recent_turns(history, max_turns=6)
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}, *previous, frozen]
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}, *epoch_prefix(ctx), *history, frozen]
         report = pending_quote = last_search = answer = None
         bundles = []
         loaded = set()
@@ -398,10 +422,11 @@ class ShoppingLeadAgent:
             step += 1
             status("thinking", "正在分析需求与规划下一步...")
             started = perf_counter()
-            messages, count, saved = compact_messages_if_needed(messages)
-            if count:
+            compaction = {}
+            messages, _, _ = compact_messages_if_needed(messages, stats=compaction)
+            if compaction:
                 trace.append(TraceStep(step=step, kind="guard", name="context_compaction",
-                                       args=dict(folded_count=count, saved_chars=saved)))
+                                       args=compaction))
             response = self.llm.chat(messages.copy(), tools=TOOL_SCHEMAS)
             calls = response.tool_calls
             trace.append(
@@ -450,6 +475,7 @@ class ShoppingLeadAgent:
                     if call.name == "update_preferences" and ledger.model_dump() != before_ledger:
                         self._invalidate(session_id, third_party)
                         recent.clear()
+                        ctx.clear_selection()
                         grounded.clear()
                         report = pending_quote = last_search = None
                         bundles.clear()
@@ -465,7 +491,7 @@ class ShoppingLeadAgent:
                     grounded.update((p.parent_asin, p) for p in found)
                 except Exception as exc:  # Return tool failures to the lead for repair.
                     payload = {"error": str(exc)}
-                content = _tool_content(payload)
+                content = _tool_content(payload, call.name)
                 event.error = payload.get("error")
                 event.summary = content[:200]
                 event.duration_ms = round((perf_counter() - started) * 1000)
@@ -491,19 +517,17 @@ class ShoppingLeadAgent:
             trace=trace,
             usage=usage,
         )
-        # Keep the IDs needed for follow-ups such as “compare the first two”.
-        reply, products = result.reply, result.products
-        saved = _json({"reply": reply, "product_asins": [p.parent_asin for p in products]})
-        history[:] = select_recent_turns(history, 5) + [
-            frozen,
-            {"role": "assistant", "content": saved if products else reply},
-        ]
+        state.turn = index
+        append_turn(state, frozen, result)
         with self.conn:
-            save_state(self.conn, session_id, state)
+            version = save_state(self.conn, session_id, state)
+            if reason and (rejected_asin or rejected_category):
+                record_episode(self.conn, session_id, "item_rejected", rejected_asin,
+                               category=rejected_category, reason=reason)
             save_recent_asins(self.conn, session_id, recent, third_party)
             save_trace(self.conn, session_id, index, user_message, trace, usage)
         if self.cache is not None:
             with suppress(Exception):
-                mirror = {"turn": index, **state.model_dump()}
+                mirror = {"state_version": version, **state.model_dump()}
                 self.cache.set(key, _json(mirror), 1800)
         return result
