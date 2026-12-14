@@ -334,10 +334,10 @@ def test_d2_each_effective_search_and_preview_checked(conn):
     fake = FakeLLMClient(*script("D2"))
     t = zh.ShoppingLeadAgent(conn, fake).run_turn("s", zh.CASES["ZH_D2"].turns[0])
     strict = next(s for s in t.trace if s.name == "search_catalog")
-    for key, value in (("max_price_usd", 6), ("min_rating", 4.8), ("query", "boots"),
-                       ("material", None), ("color", None), ("must_include", [])):
+    for mutation in ({"max_price_usd": 6}, {"min_rating": 4.8}, {"query": "boots", "category": "boots"},
+                     {"material": None}, {"color": None}, {"must_include": []}):
         changed = strict.model_copy(deep=True)
-        changed.effective_filters[key] = value
+        changed.effective_filters.update(mutation)
         t.trace = [changed, strict]
         audit = zh.Audit(conn)
         audit.zero_hit(t)

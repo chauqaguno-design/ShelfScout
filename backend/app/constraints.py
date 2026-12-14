@@ -17,7 +17,8 @@ _FAKE_LEATHER = re.compile(
 )
 _ACCESSORY = re.compile(
     r"\b(?:brooch(?:es)?|(?:lapel |hat )?pins?|brush(?:es)?|(?:shoe|boot) care|"
-    r"laces?|insoles?|polish|cleaner|repair kit|charms?|keychains?|patches?)\b"
+    r"laces?|insoles?|polish|cleaner|repair kit|charms?|keychains?|patches?|"
+    r"jotters?|notebooks?|diar(?:y|ies)|journals?)\b"
 )
 # Only use the type words in a free-text query as a sanity check, never its adjectives.
 _TYPES = re.compile(r"\b(?:hats?|caps?|boots?|shoes?|jackets?|backpacks?|bags?|belts?)\b")
@@ -77,6 +78,11 @@ def _category(product: ProductRecord, filters: SearchFilters) -> str:
     path = normalize(" ".join(product.categories))
     wanted = category_words(required)
     actual = category_words(head + " " + path)
+    leaf = normalize(product.categories[-1]) if product.categories else ""
+    if "jacket" in wanted and "vest" not in request and (
+        "vest" in category_words(leaf) or ("vest" in category_words(head) and "jacket" not in leaf)
+    ):
+        return "FAIL"
     if "hat" in wanted and "cap" in actual:
         actual.add("hat")
     if "bag" in wanted and "backpack" in actual:

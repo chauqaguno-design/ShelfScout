@@ -356,7 +356,7 @@ def test_bundle_search_scopes_and_later_bad_estimate(conn):
     result = ShoppingLeadAgent(conn, llm).run_turn("s", "防水靴子和双肩包搭一套，总预算60美元")
     boot, bag = [t.effective_filters for t in result.trace if t.effective_filters]
     assert boot["must_include"] == ["waterproof"] and "must_include" not in bag
-    assert "max_price_usd" not in bag and not result.preferences.max_price_usd
+    assert bag["max_price_usd"] == 60.0 and not result.preferences.max_price_usd
     assert ids(result) == {"DRY", "PACK"} and result.bundle_estimate.final_price_cents == 4400
 
 
@@ -379,3 +379,34 @@ def test_no_verified_evidence(conn):
     for _ in range(2):
         result = agent.run_turn("s", "找件夹克")
         assert not result.products and "NOPE" not in result.reply
+
+
+def test_compound_hiking_boot_blocks_snow_work_and_jotter():
+    snow = ProductRecord(parent_asin="S", title="Winter Snow Boots Waterproof", categories=["Boots"])
+    jotter = ProductRecord(parent_asin="J", title="Leather Jotters", categories=["Boots", "Chukka"])
+    vest = ProductRecord(parent_asin="V", title="Heated Vest Jacket", categories=["Jackets", "Vests"])
+    hike = ProductRecord(parent_asin="H", title="Men's Hiking Boots", categories=["Boots"])
+    assert validate_candidate(snow, SearchFilters(category="hiking boot")).status == "UNKNOWN"
+    assert validate_candidate(jotter, SearchFilters(category="hiking boot")).status == "FAIL"
+    assert validate_candidate(vest, SearchFilters(category="jacket")).status == "FAIL"
+    assert validate_candidate(hike, SearchFilters(category="hiking boot")).status == "PASS"
+
+
+def test_sku_level_size_does_not_block_catalog_search(conn):
+    llm = FakeLLMClient(
+        [call("update_preferences", set_hard={"size": "L", "color": "black"}),
+         call("search_catalog", query="jacket")],
+        '{"reply":"已找到黑色夹克 GOOD，下单时选 L 码即可。","product_asins":["GOOD"]}',
+    )
+    result = ShoppingLeadAgent(conn, llm).run_turn("s", "挑一件 L 码黑色夹克，预算 50 美元")
+    assert result.preferences.hard_constraints.get("size") == "L"
+    assert "GOOD" in ids(result)
+
+
+def test_explicit_empty_product_asins_is_respected(conn):
+    llm = FakeLLMClient(
+        [call("search_catalog", query="jacket")],
+        '{"reply":"这批夹克都不够轻薄，暂不推荐。","product_asins":[]}',
+    )
+    result = ShoppingLeadAgent(conn, llm).run_turn("s", "找一件超轻夹克，预算 50 美元")
+    assert result.products == [] and "暂不推荐" in result.reply

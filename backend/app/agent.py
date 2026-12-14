@@ -256,7 +256,8 @@ def _finish(conn, answer, grounded, ledger, trace, step, quote, bundles, report,
         products = [p for p in selected if p.parent_asin in eligible]
         rejected_ids = {r["asin"] for t in trace for r in t.rejected} | (set(grounded) - set(eligible))
         leaked = bool(reply and any(asin in reply for asin in rejected_ids))
-        if not reply or (not products and not ask) or len(products) != len(selected) or leaked:
+        explicit_empty = bool(reply) and selected == [] and '"product_asins"' in (answer or "")
+        if not reply or (not products and not ask and not explicit_empty) or len(products) != len(selected) or leaked:
             products = products or list(eligible.values())[:5]
             reply = "已核实：" + "、".join(
                 f"{p.parent_asin} " + (MISSING if p.price_usd is None else f"${p.price_usd:.2f}")

@@ -11,6 +11,7 @@ from app.schemas import PreferenceLedger, SearchFilters
 LIMITS = ("max_price_usd", "min_price_usd", "min_rating")
 _BUDGET = "typical_max_budget_usd"
 _MATERIAL = "excluded_material"
+_SKU_ONLY_KEYS = {"size", "shoe_size", "usual_size", "usual_shoe_size"}
 
 
 @dataclass
@@ -84,7 +85,14 @@ def item_preferences(ledger, request):
     """Scope a bundle's per-item requirements to the corresponding catalog search."""
     words = category_words(request.category or request.query)
     for part in ledger.bundle_parts:
-        if part.category in words or (part.category == "hat" and "cap" in words):
+        part_words = category_words(part.category or "")
+        head = part.category.split()[-1] if part.category else ""
+        if (
+            (part_words and part_words <= words)
+            or (head and head in words)
+            or (head == "hat" and "cap" in words)
+            or (head == "backpack" and "bag" in words)
+        ):
             item = ledger.model_copy(deep=True)
             item.category = part.category
             for key in ("material", "color"):
@@ -101,6 +109,8 @@ def filters_for(ledger, requested=None):
     filters.query = " ".join([filters.query, *ledger.soft_preferences]).strip()
     filters.must_exclude = list(dict.fromkeys(ledger.excluded_terms + filters.must_exclude))
     for key, value in ledger.hard_constraints.items():
+        if key.casefold() in _SKU_ONLY_KEYS:
+            continue
         if key in ("brand", "color", "material"):
             setattr(filters, key, value)
         else:
@@ -110,6 +120,8 @@ def filters_for(ledger, requested=None):
     for key in LIMITS:
         if getattr(filters, key) is None:
             setattr(filters, key, getattr(ledger, key))
+    if filters.max_price_usd is None and ledger.bundle_budget_usd is not None:
+        filters.max_price_usd = ledger.bundle_budget_usd
     return filters
 
 
@@ -129,7 +141,10 @@ def search_conflict(ledger, request):
     if (
         "must_include" in request.model_fields_set
         and not request.must_include
-        and any(key not in ("material", "color", "brand") for key in ledger.hard_constraints)
+        and any(
+            key not in ("material", "color", "brand") and key.casefold() not in _SKU_ONLY_KEYS
+            for key in ledger.hard_constraints
+        )
     ):
         return "must_include"
     if (
@@ -148,13 +163,15 @@ def search_conflict(ledger, request):
 
 
 _TYPES = {
+    "徒步靴": "hiking boot",
+    "登山靴": "hiking boot",
     "双肩包": "backpack",
     "背包": "backpack",
-    "靴": "boot",
-    "帽": "hat",
     "夹克": "jacket",
     "皮带": "belt",
     "围巾": "scarf",
+    "靴": "boot",
+    "帽": "hat",
 }
 _FREE = r"(?:不限|随便|不限制|放开|无所谓|不要求|没要求|取消限制)"
 _PRICE = re.compile(
