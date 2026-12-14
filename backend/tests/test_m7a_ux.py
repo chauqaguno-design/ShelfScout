@@ -53,15 +53,15 @@ def client(conn, tmp_path, monkeypatch):
     def factory():
         items = [dict(parent_asin=k, title="", price_display="", rating_display="",
                       pros=[], cons=[], attributes={}) for k in "AI"]
-        return FakeLLMClient([
-            call("compare_products", parent_asins=["A", "I"], focus="价格"),
-            call("estimate_bundle", parent_asins=["A", "I", "H"]),
-            call("list_skus_and_coupons", parent_asin="A"),
-            call("create_order_quote", sku_id="A-BLK-9"),
-        ], json.dumps(dict(summary="对比", items=items, recommendation="A")),
-            '{"reply":"完成","product_asins":["A","I"]}')
+        return FakeLLMClient(
+            [call("compare_products", parent_asins=["A", "I"], focus="价格")],
+            json.dumps(dict(summary="对比", items=items, recommendation="A")), '{"reply":"对比"}',
+            [call("estimate_bundle", parent_asins=["A", "I"])], '{"reply":"组合"}',
+            [call("list_skus_and_coupons", parent_asin="A"),
+             call("create_order_quote", sku_id="A-BLK-9")], '{"reply":"报价"}')
 
-    with TestClient(create_app(llm_factory=factory, cache=InMemoryCache(), category_skus=True)) as c:
+    llm = factory()
+    with TestClient(create_app(llm_factory=lambda: llm, cache=InMemoryCache(), category_skus=True)) as c:
         yield c
 
 
@@ -86,6 +86,8 @@ def test_legacy_skus(conn, client):
 def test_preference_change_invalidates_quote_and_generated_stage(conn, client, change):
     with conn:
         db.save_session(conn, "s", PreferenceLedger(max_price_usd=80), [])
+    assert dict(stream(client))["compare_report"]["summary"] == "对比"
+    assert dict(stream(client))["bundle_plan"]["subtotal_cents"] == 6000
     q = dict(stream(client))["quote_card"]["quote"]
     other = checkout.create_quote_snapshot(conn, "other", q["sku_id"])
     assert client.get(SESSION).json()["pending_quote"]["quote"] == q
@@ -112,7 +114,10 @@ def test_stage_and_shortlist(conn, client):
     assert client.put(url, json={"asins": ["BAD"]}).status_code == 400
     assert client.put(url, json={"asins": list("ABCDEFGHI")}).status_code == 422
     assert client.put(url, json={"asins": ["J", "A", "J"]}).is_success
-    assert dict(stream(client))["done"]["ok"]
+    assert dict(stream(client))["compare_report"]["summary"] == "对比"
+    assert dict(stream(client))["bundle_plan"]["subtotal_cents"] == 6000
+    # Missing-price items can be picked manually, never as a complete estimate.
+    assert client.put(url, json={"asins": list("JAIH")}).is_success
     with conn:
         conn.execute("INSERT INTO title_translations(parent_asin,title_zh,summary_zh) "
                      "VALUES ('A','男靴','网面')")
@@ -154,7 +159,9 @@ def test_constrained_swap(conn, client, goal):
 
 
 def test_swap_persists_both_lists_and_rejects_invalid_replacement(client):
-    assert dict(stream(client))["done"]["ok"]
+    assert dict(stream(client))["compare_report"]["summary"] == "对比"
+    assert dict(stream(client))["bundle_plan"]["subtotal_cents"] == 6000
+    assert dict(stream(client))["quote_card"]
     change = dict(parent_asin="A", goal="lower_price", exclude_asins=["I"], replacement_asin="C")
     req = dict(active_tab="results", replace=change)
     assert client.patch(SESSION + "/stage", json=req).status_code == 409

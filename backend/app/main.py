@@ -23,7 +23,8 @@ from app.checkout import (
 )
 from app.config import settings
 from app import db, memory
-from app.db import connect_db, get_product, init_db, load_session
+from app.db import connect_db, get_product, init_db, load_state
+from app.preferences import active_preferences, mark_cleared
 from app.llm import DeepSeekClient
 from app.schemas import ProductRecord, QuoteSnapshot, SkuInfo
 from app.translate import ensure_titles_zh
@@ -381,19 +382,30 @@ def create_app(
     @api.patch("/api/sessions/{session_id}/preferences")
     def patch_preferences(session_id: str, req: PreferencePatchRequest):
         with session_lock(session_id), closing(connect_db(path)) as conn:
-            ledger, history = load_session(conn, session_id)
+            state = load_state(conn, session_id)
+            ledger, _ = state.active
             before = ledger.model_dump()
+            if state.shopping_for == "self":
+                defaults = {m.key: m.value for m in db.list_user_memories(conn)}
+                if req.clear_max_price and "typical_max_budget_usd" in defaults:
+                    mark_cleared(ledger, "max_price_usd", True)
+                if req.remove_excluded and req.remove_excluded == defaults.get("excluded_material"):
+                    mark_cleared(ledger, "excluded_material", True)
             ledger.excluded_terms = [v for v in ledger.excluded_terms if v != req.remove_excluded]
             ledger.soft_preferences = [v for v in ledger.soft_preferences if v != req.remove_soft]
             ledger.hard_constraints.pop(req.remove_hard_key, None)
+            if req.clear_max_price:
+                ledger.bundle_budget_usd = None
+            if req.clear_category:
+                ledger.bundle_parts.clear()
             for field in ("max_price_usd", "min_price_usd", "min_rating", "category"):
                 if getattr(req, "clear_" + field.removesuffix("_usd")):
                     setattr(ledger, field, None)
             with conn:
                 if ledger.model_dump() != before:
                     expire_pending_quotes(conn, session_id)
-                    db.clear_recommendations(conn, session_id)
-                db.save_session(conn, session_id, ledger, history)
+                    db.clear_recommendations(conn, session_id, state.shopping_for == "third_party")
+                db.save_state(conn, session_id, state)
             with suppress(Exception):
                 cache.delete(f"shelfscout:session:{session_id}")
             return ledger
@@ -414,7 +426,7 @@ def create_app(
         source = get_product(conn, req.parent_asin, rate)
         if not source:
             raise HTTPException(404, "找不到原商品")
-        ledger, _ = load_session(conn, session_id)
+        ledger = active_preferences(conn, load_state(conn, session_id))
         return swap_candidates(conn, source, ledger, req.goal, req.exclude_asins, rate)
 
     @api.post("/api/sessions/{session_id}/swap")
@@ -446,11 +458,12 @@ def create_app(
                 for key in ("compare_report", "bundle_estimate"):
                     if stage[key] and any(i["parent_asin"] == old for i in stage[key]["items"]):
                         stage[key] = None
-                recent = db.load_recent_asins(conn, session_id)
+                third_party = load_state(conn, session_id).shopping_for == "third_party"
+                recent = db.load_recent_asins(conn, session_id, third_party)
                 recent["recent_search"] = stage["product_asins"]
                 if not stage["compare_report"]:
                     recent.pop("recent_compare", None)
-                db.save_recent_asins(conn, session_id, recent)
+                db.save_recent_asins(conn, session_id, recent, third_party)
                 conn.execute(
                     """UPDATE quote_snapshots SET status='EXPIRED'
                        WHERE session_id=? AND status='PENDING'
@@ -466,7 +479,8 @@ def create_app(
     def session(session_id: str):
         with closing(connect_db(path)) as conn:
             conn.execute("BEGIN")
-            ledger, history = load_session(conn, session_id)
+            state = load_state(conn, session_id)
+            ledger, history = state.active
             row = conn.execute(
                 """SELECT * FROM quote_snapshots WHERE session_id=? AND status='PENDING'
                    AND julianday(expires_at)>julianday('now') ORDER BY rowid DESC LIMIT 1""",
@@ -487,6 +501,7 @@ def create_app(
                 traces.append(trace)
             return {
                 "session_id": session_id, "preferences": ledger, "history": history,
+                "shopping_for": state.shopping_for,
                 "memories": [m.model_dump() for m in db.list_user_memories(conn)],
                 "stage": _stage_view(conn, db.load_stage(conn, session_id), rate),
                 "pending_quote": pending, "orders": [_enrich_order(conn, o) for o in orders],

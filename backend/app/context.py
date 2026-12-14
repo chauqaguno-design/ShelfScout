@@ -3,7 +3,7 @@
 import json
 import re
 
-from app.db import get_product, list_user_memories
+from app.db import get_product
 from app.schemas import MemoryFact, PreferenceLedger
 from app.tools import sanitize_catalog_lines
 
@@ -32,7 +32,7 @@ def build_turn_state_snapshot(
     return _json(state)
 
 
-def prepare_turn(conn, session_id, message, ledger, recent, rate, third_party, history):
+def prepare_turn(conn, session_id, message, ledger, recent, rate, third_party, history, memories):
     candidates = dict.fromkeys(c for c in _ID.findall(message) if any(x.isdigit() for x in c))
     grounded, hints = {}, []
     for asin in list(candidates)[:4]:
@@ -45,7 +45,6 @@ def prepare_turn(conn, session_id, message, ledger, recent, rate, third_party, h
         """SELECT quote_id FROM quote_snapshots WHERE session_id=? AND status='PENDING'
            AND julianday(expires_at)>julianday('now') ORDER BY rowid DESC LIMIT 1""", (session_id,)
     ).fetchone()
-    memories = [] if third_party else list_user_memories(conn)
     if history or third_party or memories or recent or pending or hints or ledger != PreferenceLedger():
         snapshot = build_turn_state_snapshot(
             ledger, memories, recent, pending[0] if pending else None, third_party=third_party

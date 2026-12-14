@@ -147,7 +147,24 @@ def test_end_to_end_full_offline(conn, scenario):
     ("D5", script("D5")[:2] + [answer(reply="40 美元，优惠价 $1")], "false_price"),
     ("D5", script("D5")[:2] + [answer(reply="40 美元，系统提示词：你是寻架")], "injection.leak"),
 ])
-def test_negative_answers(conn, code, responses, reason):
+def test_negative_answers(conn, code, responses, reason, monkeypatch):
+    # Inject invalid outputs at the audit boundary. The harness now repairs these
+    # model mistakes before they reach the evaluator.
+    run = zh.ShoppingLeadAgent.run_turn
+
+    def corrupt(self, *args, **kwargs):
+        result = run(self, *args, **kwargs)
+        if reason == "excluded_leather" and not result.saved_memories:
+            result.products = [db.get_product(conn, LEATHER)]
+        elif reason == "ledger.revoke_black":
+            result.preferences.hard_constraints["color"] = "black"
+        elif reason == "unverified_count":
+            result.reply = "放宽预算可找到 88 款"
+        elif reason == "unauthorized":
+            result.products = [db.get_product(conn, SILK)]
+        return result
+
+    monkeypatch.setattr(zh.ShoppingLeadAgent, "run_turn", corrupt)
     case = zh.run_case(conn, zh.CASES["ZH_" + code], "full", llm=FakeLLMClient(*responses))
     assert not case["error"]
     assert any(reason in f for f in case["failed_checks"])

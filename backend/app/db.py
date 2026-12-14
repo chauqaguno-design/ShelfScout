@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from app.schemas import CatalogCoverageStats, LLMUsage, PreferenceLedger, ProductRecord, TraceStep
-from app.schemas import MemoryFact
+from app.schemas import MemoryFact, SessionState
 
 
 def _to_flat_text(value: Any) -> str:
@@ -251,7 +251,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         """
     )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-    for column in ("recent_asins_json", "stage_json"):
+    for column in ("recent_asins_json", "stage_json", "scope_json", "third_party_recent_json"):
         if column not in columns:
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
     if "summary_zh" not in {r[1] for r in conn.execute("PRAGMA table_info(title_translations)")}:
@@ -302,21 +302,23 @@ def save_stage(conn, session_id: str, stage: dict) -> None:
     )
 
 
-def clear_recommendations(conn, session_id: str) -> None:
+def clear_recommendations(conn, session_id: str, third_party=False) -> None:
     # A preference change invalidates generated work, but keep the shopper's own picks.
     stage = load_stage(conn, session_id)
     save_stage(conn, session_id, {"shortlist_asins": stage["shortlist_asins"]})
-    save_recent_asins(conn, session_id, {})
+    save_recent_asins(conn, session_id, {}, third_party)
 
 
-def load_recent_asins(conn, session_id) -> dict[str, list[str]]:
-    row = conn.execute("SELECT recent_asins_json FROM sessions WHERE session_id=?",
+def load_recent_asins(conn, session_id, third_party=False) -> dict[str, list[str]]:
+    column = "third_party_recent_json" if third_party else "recent_asins_json"
+    row = conn.execute(f"SELECT {column} FROM sessions WHERE session_id=?",
                        (session_id,)).fetchone()
     return json.loads(row[0]) if row else {}
 
 
-def save_recent_asins(conn, session_id, recent: dict[str, list[str]]) -> None:
-    conn.execute("UPDATE sessions SET recent_asins_json=? WHERE session_id=?",
+def save_recent_asins(conn, session_id, recent: dict[str, list[str]], third_party=False) -> None:
+    column = "third_party_recent_json" if third_party else "recent_asins_json"
+    conn.execute(f"UPDATE sessions SET {column}=? WHERE session_id=?",
                  (json.dumps(recent), session_id))
 
 
@@ -338,6 +340,22 @@ def save_session(
                messages_json = excluded.messages_json, updated_at = CURRENT_TIMESTAMP""",
         (session_id, ledger.model_dump_json(), json.dumps(messages, ensure_ascii=False)),
     )
+
+
+def load_state(conn, session_id) -> SessionState:
+    row = conn.execute(
+        "SELECT preferences_json, messages_json, scope_json FROM sessions WHERE session_id=?",
+        (session_id,),
+    ).fetchone()
+    if not row:
+        return SessionState()
+    return SessionState(ledger=json.loads(row[0]), messages=json.loads(row[1]), **json.loads(row[2]))
+
+
+def save_state(conn, session_id, state: SessionState):
+    save_session(conn, session_id, state.ledger, state.messages)
+    conn.execute("UPDATE sessions SET scope_json=? WHERE session_id=?",
+                 (state.model_dump_json(exclude={"ledger", "messages"}), session_id))
 
 
 def save_trace(

@@ -6,10 +6,12 @@ from typing import Final, Literal
 from pydantic import BaseModel, Field
 
 from app.checkout import create_quote_snapshot, ensure_skus_for_product, list_active_coupons
-from app.db import get_product
+from app.constraints import canonical_term, normalize, validate_candidate, record_rejection
+from app.db import get_product, list_user_memories
+from app.preferences import TurnConstraints, filters_for, item_preferences, mark_cleared, search_conflict, weakened
 from app.memory import _UNTRUSTED_INJECTION_RE, strip_invisible
 from app.retrieval import search_products
-from app.schemas import BundleEstimate, BundleItem, PreferenceLedger, ProductRecord, SearchFilters
+from app.schemas import BundleEstimate, BundleItem, PreferenceLedger, ProductRecord, SearchFilters, TraceStep
 from app.skills import get_skill
 
 MISSING = "商品详情未标注"
@@ -130,31 +132,78 @@ def _update(ledger: PreferenceLedger, delta: _Delta) -> None:
     ledger.hard_constraints.update(delta.set_hard)
     kept = [v for v in ledger.soft_preferences if v.strip().casefold() not in revoked]
     ledger.soft_preferences = list(dict.fromkeys(kept + delta.add_soft))
-    ledger.excluded_terms = list(dict.fromkeys(ledger.excluded_terms + delta.exclude_terms))
+    kept = [v for v in ledger.excluded_terms if v.strip().casefold() not in revoked]
+    ledger.excluded_terms = list(dict.fromkeys(kept + delta.exclude_terms))
     ledger.revoked_history.extend(t for t in delta.revoke_terms if t not in ledger.revoked_history)
     for field in ("category", "max_price_usd", "min_price_usd", "min_rating"):
-        if f"set_{field}" in delta.model_fields_set:
-            setattr(ledger, field, getattr(delta, f"set_{field}"))
+        if field in revoked or f"set_{field}" in delta.model_fields_set:
+            value = getattr(delta, f"set_{field}")
+            setattr(ledger, field, value)
+            if field != "category":
+                mark_cleared(ledger, field, value is None)
 
 
-def _search(conn, ledger: PreferenceLedger, request: _Search, rate: float):
-    filters = SearchFilters(**request.model_dump(exclude={"top_k"}))
-    filters.must_exclude = list(dict.fromkeys(ledger.excluded_terms + filters.must_exclude))
-    filters.query = " ".join([filters.query, *ledger.soft_preferences]).strip()
-    for key, value in ledger.hard_constraints.items():
-        if key in ("brand", "color", "material") and getattr(filters, key) in (None, "", value):
-            setattr(filters, key, value)
-        else:
-            filters.must_include.append(value)
-    if ledger.category and filters.category and ledger.category != filters.category:
-        filters.must_include.append(ledger.category)
-    filters.category = filters.category or ledger.category
-    for field in ("max_price_usd", "min_price_usd", "min_rating"):
-        limit, requested = getattr(ledger, field), getattr(filters, field)
-        if limit is not None:
-            tighten = min if field == "max_price_usd" else max
-            setattr(filters, field, limit if requested is None else tighten(limit, requested))
-    result = search_products(conn, filters, top_k=request.top_k, usd_to_cny=rate)
+def _blocked(field):
+    return {"error": f"变更 {field} 会放宽硬条件，请先征得用户同意",
+            "code": "CONSENT_REQUIRED", "field": field}, []
+
+
+def _apply_delta(ledger, request, turn, standalone):
+    proposed = ledger.model_copy(deep=True)
+    if ledger.bundle_parts:
+        # Per-item categories belong on searches, never on the entire outfit.
+        request.set_category = None
+        if request.set_max_price_usd == ledger.bundle_budget_usd:
+            request = _Delta.model_validate(request.model_dump(
+                exclude_unset=True, exclude={"set_max_price_usd"}))
+    _update(proposed, request)
+    before, defaults, _ = turn.resolve(ledger)
+    after = turn.resolve(proposed)[0]
+    # Direct ledger edits have no model turn. Apply explicit revocations only to
+    # the comparison copy, so a rejected delta never leaves a partial edit.
+    if standalone and request.revoke_terms:
+        revoked = {canonical_term(t) for t in request.revoke_terms}
+        before.excluded_terms = [t for t in before.excluded_terms if canonical_term(t) not in revoked]
+        if before.category and normalize(before.category) in revoked:
+            before.category = None
+    if conflict := weakened(before, after):
+        return _blocked(conflict)
+    material = defaults.get("excluded_material")
+    if (material and material in map(canonical_term, request.revoke_terms)
+            and material not in map(canonical_term, request.exclude_terms)):
+        if not standalone:
+            return _blocked("excluded_material")
+        mark_cleared(proposed, "excluded_material", True)
+    if set(map(canonical_term, after.hard_constraints.values())) & set(
+        map(canonical_term, after.excluded_terms)
+    ):
+        return _blocked("excluded_terms")
+    # Echoing a default must not turn it into an independent session preference.
+    if ("typical_max_budget_usd" in defaults
+            and defaults["typical_max_budget_usd"] == proposed.max_price_usd):
+        proposed.max_price_usd = None
+    if material and material not in ledger.excluded_terms and material in proposed.excluded_terms:
+        proposed.excluded_terms.remove(material)
+    for key in PreferenceLedger.model_fields:
+        setattr(ledger, key, getattr(proposed, key))
+    return ledger.model_dump(exclude_none=True), []
+
+
+def _search(conn, ledger, request, rate, turn, event):
+    effective, applied, overridden = turn.resolve(ledger)
+    effective = item_preferences(effective, request)
+    if conflict := search_conflict(effective, request):
+        return _blocked(conflict)
+    filters = filters_for(effective, request)
+    event.effective_filters = filters.model_dump(exclude_defaults=True)
+    key = (filters.model_dump_json(), request.top_k)
+    if key in turn.searches:
+        event.cache_hit = True
+        result, event.rejected = turn.searches[key]
+    else:
+        result = search_products(conn, filters, top_k=request.top_k, usd_to_cny=rate,
+                                 rejected=event.rejected)
+        turn.searches[key] = result, event.rejected
     products = [item.product for item in result.items]
     payload = result.model_dump(include={"total_candidates", "suggested_attribute"})
     sanitized = 0
@@ -173,11 +222,14 @@ def _search(conn, ledger: PreferenceLedger, request: _Search, rate: float):
                 top_2_features=top_features,
             )
         )
-    payload["items"] = items
+    payload.update(items=items, applied_memory_defaults=applied,
+                   overridden_memory_keys=overridden, shopping_for=turn.shopping_for)
     if sanitized:
         payload["sanitized_untrusted_lines"] = sanitized
     if result.total_candidates == 0:
-        payload["relaxation_options"] = [o.model_dump() for o in result.relaxation_options]
+        payload["relaxation_options"] = [
+            o.model_dump(exclude={"sample_asins"}) for o in result.relaxation_options
+        ]
     return payload, products
 
 
@@ -229,6 +281,8 @@ def execute_tool(
     session_id: str | None = None,
     usd_to_cny: float = 7.25,
     category_skus: bool = False,
+    turn: TurnConstraints | None = None,
+    event: TraceStep | None = None,
 ) -> tuple[dict, list[ProductRecord]]:
     if name not in _CONTRACTS:
         return {"error": f"Unknown tool: {name}"}, []
@@ -242,11 +296,14 @@ def execute_tool(
                 return {"name": skill.name, "already_loaded": True}, []
             loaded_skills.add(skill.name)
         return {"name": skill.name, "body": skill.body}, []
+    standalone = turn is None and session_id is None
+    if isinstance(request, (_Delta, _Search)) and turn is None:
+        turn = TurnConstraints(memories={m.key: m.value for m in list_user_memories(conn)})
     if isinstance(request, _Delta):
-        _update(ledger, request)
-        return ledger.model_dump(exclude_none=True), []
+        return _apply_delta(ledger, request, turn, standalone)
     if isinstance(request, _Search):
-        return _search(conn, ledger, request, usd_to_cny)
+        return _search(conn, ledger, request, usd_to_cny, turn,
+                       event or TraceStep(step=0, kind="tool_call", name=name))
     if name == "list_skus_and_coupons":
         try:
             skus = ensure_skus_for_product(conn, request.parent_asin, category_aware=category_skus)
@@ -259,6 +316,15 @@ def execute_tool(
     if isinstance(request, _Quote):
         if not session_id:
             return {"error": "Missing session_id"}, []
+        if turn is not None:
+            row = conn.execute("SELECT parent_asin FROM skus WHERE sku_id=?", (request.sku_id,)).fetchone()
+            if row:
+                product = get_product(conn, row[0], usd_to_cny)
+                verdict = validate_candidate(product, filters_for(turn.resolve(ledger)[0]))
+                if verdict.status != "PASS":
+                    if event:
+                        record_rejection(event.rejected, row[0], verdict)
+                    return _blocked("quote")
         quote = create_quote_snapshot(conn, session_id, **request.model_dump())
         return quote.model_dump(), []
 
@@ -272,9 +338,22 @@ def execute_tool(
             return {"error": f"ASIN not found: {asin}"}, []
         products.append(product)
     if isinstance(request, _Bundle):
+        if ledger.bundle_budget_usd is not None:
+            if request.budget_usd is not None and request.budget_usd > ledger.bundle_budget_usd:
+                return _blocked("bundle_budget_usd")
+            if request.budget_usd is None:
+                request.budget_usd = ledger.bundle_budget_usd
         estimate = _estimate(conn, request, products)
         return estimate, [] if "error" in estimate else products
     if isinstance(request, _Compare):
+        if turn is not None:
+            filters = filters_for(turn.resolve(ledger)[0])
+            for product in products:
+                verdict = validate_candidate(product, filters)
+                if verdict.status != "PASS":
+                    if event:
+                        record_rejection(event.rejected, product.parent_asin, verdict)
+                    return _blocked("compare")
         return compare(products, request.focus).model_dump(), products
     data = products[0].model_dump(exclude={"title_zh", "summary_zh"})
     sanitized = 0

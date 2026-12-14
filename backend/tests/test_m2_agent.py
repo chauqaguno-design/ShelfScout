@@ -48,7 +48,7 @@ def call(name, **args):
 def test_revoke_persist_and_exclude(db):
     seed = call("update_preferences", set_hard={"material": "Leather"}, add_soft=["leather"])
     change = call("update_preferences", revoke_terms=["leather"], exclude_terms=["leather"])
-    search = call("search_catalog", query="bag", must_exclude=[])
+    search = call("search_catalog", query="bag")
     llm = FakeLLMClient([seed], "记好了", [change, search], "已排除", [search], "仍排除")
     agent = ShoppingLeadAgent(db, llm)
     agent.run_turn("s", "喜欢真皮")
@@ -72,12 +72,12 @@ def test_zero_match(db):
             ("max_price_usd", 1),
             ("max_price_usd", 1),
         ]
-        assert options[0]["sample_asins"] == ["A", "D"]
+        assert all("sample_asins" not in o for o in options)
         return f"去掉材质限制可找到{options[0]['match_count']}件"
 
     llm = FakeLLMClient([call("search_catalog", material="canvas", max_price_usd=30)], explain)
     result = ShoppingLeadAgent(db, llm).run_turn("s", "30 美元以内的帆布包")
-    assert result.reply == "去掉材质限制可找到2件" and not result.products
+    assert "去掉材质限制可找到2件" in result.reply and not result.products
 
 
 def test_isolated_compare_and_usage(db):
@@ -142,7 +142,7 @@ def test_repair_and_grounding(db):
 
 
 def test_max_steps(db):
-    llm = FakeLLMClient(*[[call("search_catalog")]] * 6)
+    llm = FakeLLMClient(*[[call("search_catalog", top_k=k)] for k in range(1, 7)])
     result = ShoppingLeadAgent(db, llm).run_turn("s", "找个包")
     assert len(llm.calls) == 6 and result.trace[-1].kind == "guard"
     assert result.usage.prompt_tokens == 60 and result.reply

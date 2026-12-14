@@ -5,8 +5,11 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from app.db import get_product, load_session, row_to_product
+from app.constraints import normalize, validate_candidate
+from app.db import get_product, load_state, row_to_product
+from app.preferences import active_preferences, filters_for, item_preferences
 from app.schemas import (
+    SearchFilters,
     ConfirmOrderResult,
     CouponInfo,
     OrderLineItem,
@@ -281,6 +284,24 @@ def _keywords(title):
             if (word := w.removesuffix("s")) not in ignore}
 
 
+def _broader_type(source, ledger):
+    if not source.categories:
+        return None
+    leaf = normalize(source.categories[-1]).removesuffix("s")
+    locked = [ledger.category, *ledger.hard_constraints.values()]
+    if any(v and normalize(v).removesuffix("s") == leaf for v in locked):
+        return None
+    if ledger.category:
+        return ledger.category
+    parent = source.categories[-2] if len(source.categories) > 1 else ""
+    if parent and normalize(parent) not in {"men", "women", "clothing", "shoes", "accessories",
+                                           "clothing, shoes & jewelry", "sports & outdoors"}:
+        return parent
+    words = _keywords(source.title)
+    return next((w for w in reversed(re.findall(r"[a-z]+", source.title.lower()))
+                 if w.removesuffix("s") in words), None)
+
+
 def find_substitutes(
     conn, parent_asin, max_price_usd: float | None, *, limit: int = 2,
     ledger: PreferenceLedger | None = None, goal=None, exclude_asins=(), usd_to_cny=7.25,
@@ -288,13 +309,12 @@ def find_substitutes(
     source = get_product(conn, parent_asin)
     if not source or limit <= 0:
         return []
-    ledger = ledger or PreferenceLedger()
+    ledger = item_preferences(ledger or PreferenceLedger(), SearchFilters(query=source.title))
     category = source.categories[-1] if source.categories else None
     gender, words = _gender(source), _keywords(source.title)
     excluded = {parent_asin, *exclude_asins}
     clauses, params = ["p.price_usd > 0"], []
     for clause, value in [
-        ("json_extract(p.categories_json, '$[#-1]') = ? COLLATE NOCASE", category),
         ("p.price_usd <= ?", max_price_usd), ("p.price_usd <= ?", ledger.max_price_usd),
         ("p.price_usd >= ?", ledger.min_price_usd), ("p.average_rating >= ?", ledger.min_rating),
     ]:
@@ -307,43 +327,60 @@ def find_substitutes(
     elif goal == "lower_price":
         clauses.append("p.price_usd < ?")
         params.append(source.price_usd)
-    rows = conn.execute(
-        f"""SELECT p.*, t.title_zh, t.summary_zh FROM products p
-            LEFT JOIN title_translations t USING(parent_asin) WHERE {' AND '.join(clauses)}""",
-        params,
-    )
-    ranked = []
-    for row in rows:
-        if row["parent_asin"] in excluded:
-            continue
-        p = row_to_product(row, usd_to_cny)
-        if gender and _gender(p) not in (None, gender):
-            continue
-        overlap = len(words & _keywords(p.title))
-        if not category and not overlap:
-            continue
-        text = " ".join([p.title, p.store, *p.categories, *p.features, *p.description,
-                         str(p.details), row["raw_text"]]).casefold()
-        if any(term.strip().casefold() in text for term in ledger.excluded_terms if term.strip()):
-            continue
-        required = [ledger.category, *ledger.hard_constraints.values()]
-        if any(t and t.strip().casefold() not in text for t in required):
-            continue
-        rating = p.average_rating or 0
-        if goal == "higher_rating":
-            rank = (-rating, -p.rating_number, -overlap, p.price_usd)
-        else:
-            rank = (-overlap, p.price_usd, -rating, -p.rating_number)
-        ranked.append((rank, p.parent_asin, p))
-    return [p for _, _, p in sorted(ranked)[:limit]]
+
+    def ranked_matches(condition, *args, broader=None):
+        rows = conn.execute(
+            f"""SELECT p.*, t.title_zh, t.summary_zh FROM products p
+                LEFT JOIN title_translations t USING(parent_asin)
+            WHERE {' AND '.join(clauses)} AND {condition}""",
+            [*params, *args],
+        )
+        ranked = []
+        filters = filters_for(ledger)
+        if broader and not filters.category:
+            filters.category = broader
+        for row in rows:
+            if row["parent_asin"] in excluded:
+                continue
+            p = row_to_product(row, usd_to_cny)
+            if gender and _gender(p) != gender:
+                continue
+            overlap = len(words & _keywords(p.title))
+            if not category and not overlap:
+                continue
+            if validate_candidate(p, filters).status != "PASS":
+                continue
+            rating = p.average_rating or 0
+            if goal == "higher_rating":
+                rank = (-rating, -p.rating_number, -overlap, p.price_usd)
+            else:
+                rank = (-overlap, p.price_usd, -rating, -p.rating_number)
+            ranked.append((rank, p.parent_asin, p))
+        return [p for _, _, p in sorted(ranked)[:limit]]
+
+    if not category:
+        return ranked_matches("1")
+    matches = ranked_matches("json_extract(p.categories_json, '$[#-1]') = ? COLLATE NOCASE",
+                             category)
+    if matches or not (broader := _broader_type(source, ledger)):
+        return matches
+    term = normalize(broader).removesuffix("s")
+    return ranked_matches(
+        "(instr(lower(p.title), ?) OR instr(lower(p.categories_json), ?))", term, term,
+        broader=broader)
 
 
 def swap_candidates(conn, source, ledger, goal, exclude_asins, rate):
+    ledger = item_preferences(ledger, SearchFilters(query=source.title))
     products = find_substitutes(
         conn, source.parent_asin, None, ledger=ledger, limit=3, goal=goal,
         exclude_asins=exclude_asins, usd_to_cny=rate,
     )
     kept = ["同类目 · " + source.categories[-1] if source.categories else "标题核心词匹配"]
+    if products and source.categories and (
+        not products[0].categories or products[0].categories[-1].casefold() != source.categories[-1].casefold()
+    ):
+        kept = ["同大类 · " + _broader_type(source, ledger)]
     if _gender(source):
         kept.append("排除相反人群")
     if ledger.excluded_terms:
@@ -466,7 +503,7 @@ def confirm_order(
     if drift:
         alternatives = find_substitutes(
             conn, sku.parent_asin, line.unit_price_cents / 100,
-            ledger=load_session(conn, session_id)[0],
+            ledger=active_preferences(conn, load_state(conn, session_id)),
             exclude_asins=[item.parent_asin for item in q.items],
         )
         return ConfirmOrderResult(

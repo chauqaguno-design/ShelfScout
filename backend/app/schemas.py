@@ -83,7 +83,24 @@ class PreferenceLedger(BaseModel):
     max_price_usd: float | None = None
     min_price_usd: float | None = None
     min_rating: float | None = None
+    cleared_fields: list[str] = Field(default_factory=list)
+    bundle_parts: list[SearchFilters] = Field(default_factory=list)
+    bundle_budget_usd: float | None = None
     revoked_history: list[str] = Field(default_factory=list)
+
+
+class SessionState(BaseModel):
+    ledger: PreferenceLedger = Field(default_factory=PreferenceLedger)
+    messages: list[dict] = Field(default_factory=list)
+    shopping_for: Literal["self", "third_party"] = "self"
+    third_party_ledger: PreferenceLedger = Field(default_factory=PreferenceLedger)
+    third_party_messages: list[dict] = Field(default_factory=list)
+
+    @property
+    def active(self):
+        if self.shopping_for == "third_party":
+            return self.third_party_ledger, self.third_party_messages
+        return self.ledger, self.messages
 
 
 class CompareItem(BaseModel):
@@ -117,6 +134,9 @@ class TraceStep(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
     summary: str = ""
     error: str | None = None
+    effective_filters: dict[str, Any] | None = None
+    rejected: list[dict] = Field(default_factory=list)
+    cache_hit: bool = False
     duration_ms: int = 0
     usage: LLMUsage | None = None
 

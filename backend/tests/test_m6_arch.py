@@ -175,10 +175,11 @@ def test_api(conn, tmp_path, monkeypatch):
 
     llm = FakeLLMClient([
         ToolCall("1", "load_skill", {"name": "planning-goals"}),
-        call("update_preferences", set_category="bag", set_max_price_usd=80, add_soft=["light"],
-             set_min_price_usd=10, set_min_rating=3, set_hard={"size": "M"}, exclude_terms=["red"]),
         call("estimate_bundle", parent_asins=["KIT_001", "B"])],
-        '{"reply":"组合","suggestions":["再看看"]}')
+        '{"reply":"组合","suggestions":["再看看"]}',
+        [call("update_preferences", set_category="bag", set_max_price_usd=80, add_soft=["light"],
+              set_min_price_usd=10, set_min_rating=3, set_hard={"size": "M"}, exclude_terms=["red"])],
+        '{"reply":"已更新"}')
     cache = InMemoryCache()
     with TestClient(create_app(llm_factory=lambda: llm, cache=cache)) as client:
         url, session = "/api/memories", "/api/sessions/s"
@@ -194,6 +195,9 @@ def test_api(conn, tmp_path, monkeypatch):
         assert events["bundle_plan"]["subtotal_cents"] == 7999
         assert events["suggestions"]["items"] == ["再看看"]
         assert client.delete(url).json()["deleted"] == 1 and not client.get(url).json()["items"]
+        # Apply the single-item constraints separately from the mixed bundle.
+        assert dict(stream(client))["done"]["ok"]
+        assert client.get(session).json()["preferences"]["min_rating"] == 3
         patch = dict(remove_excluded="red", remove_hard_key="size", remove_soft="light",
                      clear_max_price=True, clear_min_price=True, clear_min_rating=True, clear_category=True)
         assert cache.get("shelfscout:session:s")
@@ -226,13 +230,14 @@ def test_translation_api(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "redis_url", "")
     from app.main import create_app
     sku = checkout.ensure_skus_for_product(conn, "E")[0]
-    calls = [call("estimate_bundle", parent_asins=["B", "C"]),
-             call("create_order_quote", sku_id=sku.sku_id)]
-    llm = FakeLLMClient(calls, '{"reply":"好","product_asins":["B"]}')
+    calls = [call("estimate_bundle", parent_asins=["B", "C", "E"])]
+    llm = FakeLLMClient(calls, '{"reply":"好","product_asins":["B"]}',
+                        [call("create_order_quote", sku_id=sku.sku_id)], '{"reply":"报价"}')
     tr = FakeLLMClient('{"translations":{"B":"鞋","C":"帽子","E":"腰带"}}', '{"translations":{"KIT_001":"背包"}}')
     with TestClient(create_app(llm_factory=lambda: llm, translator_factory=lambda: tr)) as client:
         events = dict(stream(client))
         assert events["product_card"]["products"][0]["title_zh"] == "鞋"
         assert events["bundle_plan"]["items"][1]["title_zh"] == "帽子"
+        events = dict(stream(client))
         assert events["quote_card"]["product"]["title_zh"] == "腰带" and len(tr.calls) == 1
         assert client.get("/api/products/KIT_001").json()["product"]["title_zh"] == "背包"

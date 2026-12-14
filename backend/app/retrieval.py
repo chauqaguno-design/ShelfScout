@@ -6,6 +6,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Iterator
 
+from app.constraints import normalize, record_rejection, validate_candidate
 from app.db import row_to_product
 from app.schemas import (
     AttributeSpread,
@@ -50,12 +51,14 @@ def _conditions(filters: SearchFilters) -> tuple[str, list]:
         columns = ("p.store", "p.title", "p.details_json")
         clauses.append("(" + " OR ".join(f"instr(casefold({c}), ?)" for c in columns) + ")")
         params.extend([filters.brand.casefold()] * len(columns))
-    required = [filters.category, filters.material, filters.color, *filters.must_include]
-    for terms, operator in ((required, "> 0"), (filters.must_exclude, "= 0")):
-        for term in terms:
-            if term and term.strip():
-                clauses.append(f"instr(casefold(p.raw_text), ?) {operator}")
-                params.append(term.strip().casefold())
+    # A cheap positive prefilter only. Negations, word boundaries and categories
+    # require the same evidence check for ordinary results and relaxation counts.
+    for term in (filters.material, filters.color, *filters.must_include):
+        if term and term.strip():
+            word = normalize(term).split()[-1]
+            if word != "grey":
+                clauses.append("(p.raw_text = '' OR instr(casefold(p.raw_text), ?) > 0)")
+                params.append(word)
     return " AND ".join(clauses), params
 
 
@@ -94,6 +97,26 @@ def _rank(
     return rrf_fuse([strict, broad, semantic]), set(strict)
 
 
+def _eligible(conn, filters, ranked, rejected):
+    if not any((filters.query, filters.category, filters.color, filters.material,
+                filters.brand, filters.must_include, filters.must_exclude)):
+        return ranked  # Numeric limits and missing values are handled by SQL.
+    accepted = set()
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    for row in cursor.execute(
+        "SELECT * FROM products WHERE parent_asin IN (SELECT value FROM json_each(?))",
+        (json.dumps([asin for asin, _ in ranked]),),
+    ):
+        product = row_to_product(row)
+        verdict = validate_candidate(product, filters)
+        if verdict.status == "PASS":
+            accepted.add(product.parent_asin)
+        elif rejected is not None:
+            record_rejection(rejected, product.parent_asin, verdict)
+    return [pair for pair in ranked if pair[0] in accepted]
+
+
 def search_products(
     conn: sqlite3.Connection,
     filters: SearchFilters,
@@ -101,8 +124,10 @@ def search_products(
     top_k: int = 10,
     usd_to_cny: float = 7.25,
     dense_ranks: list[str] | None = None,
+    rejected: list | None = None,
 ) -> SearchResponse:
     ranked, strict = _rank(conn, filters, dense_ranks)
+    ranked = _eligible(conn, filters, ranked, rejected)
     top = ranked[: max(0, top_k)]
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
@@ -157,6 +182,7 @@ def relax_constraints(
     for field, description, value in _alternatives(filters):
         relaxed = filters.model_copy(update={field: value})
         ranked, _ = _rank(conn, relaxed)
+        ranked = _eligible(conn, relaxed, ranked, None)
         if ranked:
             options.append(
                 RelaxationOption(

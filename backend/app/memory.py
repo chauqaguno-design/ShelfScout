@@ -8,7 +8,7 @@ MEMORY_KEYS = ("usual_size", "usual_shoe_size", "preferred_color", "excluded_mat
                "typical_max_budget_usd", "preferred_brand")
 _COLORS = dict(黑色="black", 白色="white", 蓝色="blue", 灰色="grey", 棕色="brown",
                红色="red", 绿色="green", 粉色="pink", 卡其色="khaki", gray="grey")
-_MATERIALS = dict(真皮="leather", 皮革="leather", 牛皮="leather", 羊毛="wool", 麂皮="suede",
+_MATERIALS = dict(帆布="canvas", 真皮="leather", 皮革="leather", 牛皮="leather", 羊毛="wool", 麂皮="suede",
                   翻毛皮="suede", 皮草="fur", 毛皮="fur", 丝绸="silk", 真丝="silk",
                   涤纶="polyester", 聚酯="polyester", 尼龙="nylon", 棉="cotton", 纯棉="cotton")
 _COLORS.update({v: v for v in (*_COLORS.values(), "navy", "beige", "purple", "yellow", "orange")})
@@ -63,14 +63,23 @@ def validate_and_normalize_memory(key: str, value: str) -> tuple[str, str]:
 
 def is_third_party_shopping(message: str) -> bool:
     message = strip_invisible(message)
-    return bool(re.search(r"帮朋友|给朋友|替朋友|送朋友|送人|送礼|给别人|给爸妈|给妈妈|给爸爸|给孩子|帮同事", message))
+    return bool(re.search(
+        r"(?:帮|给|替|送|为)(?:我|我的)?(?:朋友|室友|爸妈|父母|父亲|母亲|爸爸|妈妈|同事|"
+        r"孩子|别人|闺蜜|男友|女友|男朋友|女朋友|老公|老婆|家人|同学)|送人|送礼|代购",
+        re.sub(r"\s+", "", message),
+    ))
 
 
-def explicit_exclusions(message: str) -> list[str]:
-    if is_third_party_shopping(message) or re.search(r"[?？]", message):
+def is_self_shopping_return(message: str) -> bool:
+    return bool(re.search(r"(?:给|帮|为|回到|换回|切回)(?:我)?自己|我自己(?:买|用|穿|戴|挑|看)",
+                          re.sub(r"\s+", "", strip_invisible(message))))
+
+
+def explicit_exclusions(message: str, *, scoped=False) -> list[str]:
+    if (not scoped and is_third_party_shopping(message)) or re.search(r"[?？]", message):
         return []
     text = re.sub(r"\s+", "", strip_invisible(message).lower())
-    pattern = rf"(?<!不是)(?<!不)(?:不要|排除|别推荐)({_TERM_PATTERN}(?:[和或、及]{_TERM_PATTERN})*)"
+    pattern = rf"(?<!不是)(?<!不)(?:不要|排除|别推荐|避开)({_TERM_PATTERN}(?:[和或、及]{_TERM_PATTERN})*)"
     terms = [t for clause in re.findall(pattern, text) for t in re.split("[和或、及]", clause)]
     return list(dict.fromkeys(_TERMS[t] for t in terms))
 

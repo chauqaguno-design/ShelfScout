@@ -97,13 +97,14 @@ def test_chat_stream_never_orders(client, db):
     ]
     assert status[2]["message"] == "正在检索商品库..." and status[-1]["step"] == 2
     deltas = [data["delta"] for name, data in events if name == "text_delta"]
-    assert len(deltas) > 1 and "".join(deltas) == REPLY
-    assert [name for name, _ in events[-5:]] == [
-        "product_card", "compare_report", "quote_card", "trace", "done",
+    assert len(deltas) > 1 and "".join(deltas) == "A-BLK-M × 1 报价 $20.00，待您点击确认，尚未下单。"
+    assert [name for name, _ in events[-4:]] == [
+        "product_card", "quote_card", "trace", "done",
     ]
     data = dict(events)
-    assert [p["parent_asin"] for p in data["product_card"]["products"]] == ["A", "B"]
-    assert data["compare_report"]["summary"] == "价格对比"
+    assert [p["parent_asin"] for p in data["product_card"]["products"]] == ["A"]
+    assert "compare_report" not in data
+    assert any(t["summary"] == "价格对比" for t in data["trace"]["steps"])
     assert data["quote_card"]["product"]["price_cny"] == 140
     assert data["quote_card"]["sku"]["stock"] == 5
     assert data["trace"]["steps"] and data["trace"]["preferences"]["max_price_usd"] == 25
