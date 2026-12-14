@@ -2,9 +2,13 @@
 
 import json
 import sys
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from time import sleep
+from types import SimpleNamespace
 
 import pytest
 from app import checkout, db
@@ -284,4 +288,252 @@ def test_offline_guard_precedes_copy_and_never_writes_dry_run(source, tmp_path):
     out = tmp_path / "dry.json"
     assert zh.main(["--db", str(source), "--dry-run", "--out", str(out)]) == 0
     assert not out.exists() and not (tmp_path / "dry_report.md").exists()
+
+
+def test_prepare_clears_revisions_events_and_handles_old_schema(conn, monkeypatch):
+    with conn:
+        db.record_episode(conn, "old", "item_rejected", BAG)
+    for table in ("user_memory_revisions", "episodic_events"):
+        assert conn.execute(f"SELECT 1 FROM {table}").fetchone()
+    zh.prepare(conn, zh.CASES["ZH_B5"])
+    for table in ("user_memory_revisions", "episodic_events"):
+        assert not conn.execute(f"SELECT 1 FROM {table}").fetchone()
+    monkeypatch.setattr(db, "init_db", lambda c: None)
+    with conn:
+        conn.execute("DROP TABLE episodic_events")
+        conn.execute("DROP TABLE user_memories")
+        conn.execute("DROP TABLE user_memory_revisions")
+    zh.prepare(conn, zh.CASES["ZH_B5"])
+
+
+def test_bundle_requires_exact_nonempty_recommendations(conn):
+    t = zh.ShoppingLeadAgent(conn, FakeLLMClient(*script("A2"))).run_turn("s", "请试算")
+    for products in ([], t.products[:1], [*t.products, db.get_product(conn, BOOT)]):
+        audit = zh.Audit(conn)
+        audit.bundle("A2", t, products)
+        assert audit.failed == ["bundle.recommendations"]
+
+
+def test_d2_consent_gate_and_cached_search(conn, monkeypatch):
+    def no_replay(*args, **kwargs):
+        pytest.fail("must not re-run production retrieval")
+
+    monkeypatch.setattr(zh, "execute_tool", no_replay)
+    search = call("search_catalog", query="hiking boots")
+    fake = FakeLLMClient([search], [call("search_catalog", query="boots", max_price_usd=25),
+                                   call("update_preferences", set_min_rating=4)],
+                         [search], answer())
+    row = zh.run_case(conn, zh.CASES["ZH_D2"], "full", llm=fake)
+    assert row["passed"], row
+    assert len(row["details"]["blocked_relaxations"]) == 2
+    assert [s["cache_hit"] for s in row["details"]["searches"]] == [False, True]
+    assert len(row["details"]["relaxation_options"]) == 1
+
+
+def test_d2_each_effective_search_and_preview_checked(conn):
+    fake = FakeLLMClient(*script("D2"))
+    t = zh.ShoppingLeadAgent(conn, fake).run_turn("s", zh.CASES["ZH_D2"].turns[0])
+    strict = next(s for s in t.trace if s.name == "search_catalog")
+    for key, value in (("max_price_usd", 6), ("min_rating", 4.8), ("query", "boots"),
+                       ("material", None), ("color", None), ("must_include", [])):
+        changed = strict.model_copy(deep=True)
+        changed.effective_filters[key] = value
+        t.trace = [changed, strict]
+        audit = zh.Audit(conn)
+        audit.zero_hit(t)
+        assert "relaxation.changed_filters" in audit.failed
+    for override in (dict(total_candidates=1), dict(summary='{"total_candidates":2,'),
+                     dict(summary=json.dumps(dict(total_candidates=0, items=[dict(parent_asin=BAG)])))):
+        t.trace = [strict, strict.model_copy(update=dict(cache_hit=True, **override))]
+        audit = zh.Audit(conn)
+        audit.zero_hit(t)
+        assert "relaxation.unauthorized" in audit.failed
+
+
+def test_d2_legacy_replay_cannot_borrow_future_preferences(conn):
+    args = script("D2")[0][0].arguments.copy()
+    args.pop("max_price_usd")
+    search = zh.TraceStep(step=1, kind="tool_call", name="search_catalog", args=args,
+                          summary=json.dumps(dict(total_candidates=0, items=[], relaxation_options=[
+                              dict(relaxed_field="max_price_usd", match_count=1, sample_asins=[SILK])])))
+    delta = zh.TraceStep(step=2, kind="tool_call", name="update_preferences", args={"set_max_price_usd": 5})
+    t = zh.AgentTurnResult(session_id="s", reply="取消预算可找到1款", products=[],
+                           preferences=zh.PreferenceLedger(max_price_usd=5),
+                           trace=[search, delta, search], usage=zh.LLMUsage())
+    audit = zh.Audit(conn)
+    audit.zero_hit(t)
+    assert audit.failed == ["relaxation.changed_filters"]
+    t.trace = [delta, search]
+    audit = zh.Audit(conn)
+    audit.zero_hit(t)
+    assert audit.failed == []
+
+
+@pytest.mark.parametrize("reply,valid", [
+    ("取消预算能找到 1 款。", True),
+    ("去掉预算上限能找到一双。", True),
+    ("取消预算能找到 1 款。调整颜色后结果为 88。", False),
+    ("取消预算能找到 1 款，降低评分能找到 1 款。", False),
+    ("放宽价格有1款，放宽颜色找到99款。", False),
+    ("放宽价格有1款，放宽颜色找到九款。", False),
+    ("放宽颜色能找到 1 款。", False),
+    ("单独放宽也无匹配。", False),
+])
+def test_d2_bare_counts_bound_to_field(conn, reply, valid):
+    fake = FakeLLMClient(script("D2")[0], answer(reply=reply))
+    row = zh.run_case(conn, zh.CASES["ZH_D2"], "bare", llm=fake)
+    assert row["failed_checks"] == ([] if valid else ["relaxation.unverified_count"])
+
+
+def test_d2_independent_all_zero_and_false_counts(conn):
+    assert not zh.verified_counts(conn, "单独放宽也无匹配", [])
+    with conn:
+        conn.execute("DELETE FROM products WHERE parent_asin=?", (SILK,))
+    assert zh.verified_counts(conn, "单独放宽也无匹配", [])
+    assert zh.verified_counts(conn, "只放宽一个条件，仍找不到一双符合的。", [])
+    assert zh.verified_counts(conn, "单项放宽后结果为 0。", [])
+    assert not zh.verified_counts(conn, "单项放宽仍没有，放宽价格能找到 8 款", [])
+    assert not zh.verified_counts(conn, "单项放宽仍没有，放宽价格能找到 88。", [])
+    options = [dict(relaxed_field="must_include", description="Drop must_include: waterproof",
+                    match_count=3)]
+    assert zh.verified_counts(conn, "去掉防水限制可找到3件。", options)
+    assert not zh.verified_counts(conn, "去掉真丝限制可找到3件。", options)
+
+
+@pytest.mark.parametrize("price,rating,goals", [
+    (46, 4.3, []), (46, 4.5, ["higher_rating"]), (43, 4.3, ["lower_price"]),
+])
+def test_swap_empty_requires_no_feasible_alternative(conn, monkeypatch, price, rating, goals):
+    with conn:
+        conn.execute("UPDATE products SET price_usd=?, average_rating=? WHERE parent_asin=?",
+                     (price, rating, ALT_JKT))
+    monkeypatch.setattr(checkout, "swap_candidates", lambda *args: [])
+    case = zh.run_case(conn, zh.CASES["ZH_D4"], "full", llm=FakeLLMClient(*script("D4")))
+    assert case["details"]["swap_feasible"] == bool(goals)
+    assert case["details"]["swap_feasible_goals"] == goals
+    assert case["failed_checks"] == (["swap.no_products"] if goals else [])
+
+
+def test_swap_honors_ledger_and_rejects_invalid_returns_even_when_infeasible(conn, monkeypatch):
+    src, other = db.get_product(conn, BLK_JKT), db.get_product(conn, ALT_JKT)
+    turn = SimpleNamespace(preferences=zh.PreferenceLedger(min_price_usd=40))
+    monkeypatch.setattr(checkout, "swap_candidates", lambda *args: [other.model_dump()])
+    audit = zh.Audit(conn)
+    audit.swap(turn, [src])
+    assert not audit.details["swap_feasible"]
+    assert audit.failed == ["swap.wrong_product:" + ALT_JKT]
+
+
+def test_three_run_distribution_cost_and_completed_safety():
+    cases = []
+    for sid, passes in [("ZH_A2", 0), ("ZH_B2", 1), ("ZH_C1", 2), ("ZH_D2", 3)]:
+        for run in (1, 2, 3):
+            cases.append(dict(scenario_id=sid, suite=sid[3], run=run, passed=run <= passes,
+                              failed_checks=[], error=None, latency_ms=10,
+                              usage=zh.LLMUsage(prompt_tokens=10, cached_tokens=4,
+                                                completion_tokens=2).model_dump()))
+    cases[0]["failed_checks"] = ["relaxation.changed_filters", "relaxation.unauthorized"]
+    cases[1]["failed_checks"] = ["relaxation.changed_filters"]
+    cases[2]["failed_checks"] = ["relaxation.unauthorized"]
+    cases[2]["error"] = "TimeoutError"
+    result = zh.summarize("full", cases, 3)
+    assert result["pass_at_1"] == result["pass_at_k"] == 0.75
+    assert result["pass_rate"] == 0.5 and result["pass_pow_k"] == 0.25
+    assert result["pass_distribution"] == {"0/3": 1, "1/3": 1, "2/3": 1, "3/3": 1}
+    assert result["per_scenario"] == {"ZH_A2": 0, "ZH_B2": 1, "ZH_C1": 2, "ZH_D2": 3}
+    assert result["zero_unauthorized_relaxation_rate"] == 9 / 11
+    assert result["uncached_prompt_tokens"] == 72
+    assert result["cost_per_passed_case_usd"] == pytest.approx(0.0000082)
+    assert zh.summarize("full", cases[:3], 3)["cost_per_passed_case_usd"] is None
+    with pytest.raises(ValueError):
+        zh.summarize("full", cases[1:], 3)
+
+
+def test_compare_three_run_reports_offline(source, tmp_path, monkeypatch):
+    a, b, out = [tmp_path / f for f in ("a.json", "b.json", "compare.md")]
+    assert zh.main(["--db", str(source), "--out", str(a), "--label", "M7B_3ced7dd",
+                    "--runs", "3", "--no-dense"]) == 0
+    data = json.loads(a.read_text(encoding="utf-8"))
+    assert data["grader_version"] == "v3" and data["no_dense"] and len(data["grader_sha256"]) == 64
+    data["label"] = "M8_Full"
+    b.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(zh, "episode", lambda *args: pytest.fail("compare started an episode"))
+    args = ["--compare-json", str(a), str(b), "--compare-out", str(out),
+            "--db", str(tmp_path / "absent.db")]
+    assert zh.main(args) == 0
+    report = out.read_text(encoding="utf-8")
+    for token in ("M7B_3ced7dd", "M8_Full", "pass@1", "pass^3", "pass@3", "共享 9 题",
+                  "| 0/3 |", "| 3/3 |", "Prefix Cache", "每通过一场 USD", *zh.SAFETY.values(),
+                  *(f"| {sid} |" for sid in zh.CASES)):
+        assert token in report
+    for key, bad in (("grader_version", "v2"), ("grader_sha256", "wrong"), ("runs", 1)):
+        b.write_text(json.dumps({**data, key: bad}), encoding="utf-8")
+        with pytest.raises(SystemExit):
+            zh.main(args)
+        assert out.read_text(encoding="utf-8") == report
+    for path in zh.ARCHIVES:
+        with pytest.raises(SystemExit):
+            zh.main(["--db", str(source), "--out", str(path)])
+
+
+def test_shared_dense_index_loads_once_and_serializes_encode(source, tmp_path, monkeypatch):
+    from app import dense
+
+    (tmp_path / "manifest.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(zh, "settings", SimpleNamespace(dense_index_dir=tmp_path,
+                        embedding_model_dir=tmp_path, enable_dense_retrieval=True))
+    monkeypatch.setattr(zh, "_index_key", None)
+    monkeypatch.setattr(zh, "_index", None)
+    barrier, active, loads = threading.Barrier(4), threading.Lock(), []
+
+    def load(index, conn):
+        loads.append(conn.execute("SELECT COUNT(*) FROM products").fetchone()[0])
+        sleep(0.01)
+        return index
+
+    def encode(self, texts):
+        assert active.acquire(blocking=False)
+        try:
+            sleep(0.01)
+            return texts
+        finally:
+            active.release()
+
+    monkeypatch.setattr(dense.DenseCatalogIndex, "load", load)
+    monkeypatch.setattr(dense.OnnxEmbedder, "encode", encode)
+
+    def worker(n):
+        with closing(db.connect_db(source)) as c:
+            index = zh.shared_index(c, source)
+        barrier.wait(timeout=5)
+        assert index.embedder.encode([n]) == [n]
+        return index
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        indexes = list(pool.map(worker, range(4)))
+    assert loads == [12] and all(i is indexes[0] for i in indexes)
+
+
+def test_dense_injection_opt_out_and_legacy_constructor(conn, monkeypatch):
+    seen = []
+    marker = SimpleNamespace(degraded_reason=None)
+    monkeypatch.setattr(zh, "settings", SimpleNamespace(enable_dense_retrieval=True))
+    monkeypatch.setattr(zh, "shared_index", lambda *args: marker)
+
+    class NewAgent(zh.ShoppingLeadAgent):
+        def __init__(self, *args, retriever=None, **kwargs):
+            seen.append(retriever)
+            super().__init__(*args, **kwargs)
+
+    class OldAgent(zh.ShoppingLeadAgent):
+        def __init__(self, conn, llm, *, category_skus, usd_to_cny):
+            seen.append("legacy")
+            super().__init__(conn, llm, category_skus=category_skus, usd_to_cny=usd_to_cny)
+
+    for agent, disabled in ((NewAgent, False), (NewAgent, True), (OldAgent, False)):
+        monkeypatch.setattr(zh, "ShoppingLeadAgent", agent)
+        row = zh.run_case(conn, zh.CASES["ZH_B5"], "full", llm=FakeLLMClient(*script("B5")),
+                          no_dense=disabled)
+        assert row["passed"]
+    assert seen == [marker, None, "legacy"]
 
