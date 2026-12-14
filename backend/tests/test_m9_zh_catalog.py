@@ -722,6 +722,85 @@ def test_zh_consent_required_and_zero_hit_emit_interactive_clarification():
     assert len(res_zero.suggestions) >= 1 and all(len(s) <= 24 for s in res_zero.suggestions)
 
 
+def test_zh_stagnation_breaker_and_graceful_tool_free_wrap_up():
+    from app.llm import ToolCall
+
+    conn = db.connect_db(":memory:")
+    _seed_zh_db(conn)
+    db.upsert_user_memory(conn, "typical_max_budget_cny", "150", source="explicit", source_quote="平时预算150")
+    state = db.load_state(conn, "s-stag")
+    state.ledger = PreferenceLedger(category="帽子", max_price_usd=100.0)
+    db.save_state(conn, "s-stag", state)
+
+    # 1) Stagnation breaker trips on 2nd consecutive error step (instead of burning 12 steps)
+    #    and executes a tool-free wrap-up call (tools=None) to produce a clean clarification reply.
+    class StagnantStubLLM:
+        def __init__(self):
+            self.calls = []
+
+        def chat(self, messages, tools=None, response_format=None):
+            self.calls.append((messages, tools))
+            if tools is not None:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCall(f"e{len(self.calls)}", "update_preferences", {"set_max_price_cny": 500})],
+                    usage=LLMUsage(),
+                )
+            return LLMResponse(
+                content=json.dumps({
+                    "reply": "当前预算上限为 100 元，需要恢复平时 150 元还是放宽到其他金额？",
+                    "ask_attribute": "max_price_cny",
+                    "product_asins": [],
+                    "suggestions": ["预算恢复到 150 元", "继续按 100 元以内"],
+                }, ensure_ascii=False),
+                tool_calls=[],
+                usage=LLMUsage(),
+            )
+
+    llm_stag = StagnantStubLLM()
+    res_stag = ShoppingLeadAgent(conn, llm_stag, category_skus=True).run_turn("s-stag", "继续看看")
+    # Only 2 tool turns + 1 tool-free wrap-up (total 3 calls, not 12!)
+    assert len(llm_stag.calls) == 3 and llm_stag.calls[-1][1] is None
+    guard_names = {t.name for t in res_stag.trace if t.kind == "guard"}
+    assert {"stagnation_breaker", "graceful_wrap_up"} <= guard_names
+    assert "恢复平时 150 元" in res_stag.reply and res_stag.ask_attribute == "max_price_cny"
+
+    # 2) Remaining-steps nudge fires at remaining==2 and max_steps triggers tool-free wrap-up
+    #    so the model still curates products cleanly instead of dumping raw fallback text.
+    class BudgetCapStubLLM:
+        def __init__(self):
+            self.calls = []
+
+        def chat(self, messages, tools=None, response_format=None):
+            self.calls.append((messages, tools))
+            if tools is not None:
+                q = ["不锈钢菜刀", "切片菜刀", "家用菜刀"][len(self.calls) - 1]
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCall(f"s{len(self.calls)}", "search_catalog", {"query": q, "max_price_cny": 200})],
+                    usage=LLMUsage(),
+                )
+            return LLMResponse(
+                content=json.dumps({
+                    "reply": "综合筛选后最推荐十八子作不锈钢切片刀（¥196）。",
+                    "ask_attribute": None,
+                    "product_asins": ["a0011223344556677"],
+                    "suggestions": [],
+                }, ensure_ascii=False),
+                tool_calls=[],
+                usage=LLMUsage(),
+            )
+
+    conn2 = db.connect_db(":memory:")
+    _seed_zh_db(conn2)
+    llm_cap = BudgetCapStubLLM()
+    res_cap = ShoppingLeadAgent(conn2, llm_cap, max_steps=3, category_skus=True).run_turn("s-cap", "挑一把 200 元以内不锈钢菜刀")
+    assert any("仅剩最后 2 次工具调用预算" in m["content"] for m in llm_cap.calls[1][0] if m["role"] == "user")
+    assert llm_cap.calls[-1][1] is None
+    assert {"max_steps", "graceful_wrap_up"} <= {t.name for t in res_cap.trace if t.kind == "guard"}
+    assert "最推荐十八子作" in res_cap.reply and [p.parent_asin for p in res_cap.products] == ["a0011223344556677"]
+
+
 def test_zh_structured_material_veto_and_compound_head_and_sku_keys():
     from app.preferences import TurnConstraints, filters_for
     from app.schemas import TraceStep

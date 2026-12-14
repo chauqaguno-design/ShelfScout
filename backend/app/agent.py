@@ -357,7 +357,7 @@ class ShoppingLeadAgent:
         seed_default_coupons(self.conn, locale=self.locale)
         self.llm = llm
         self.cache = cache
-        self.max_steps = (8 if self.locale == "zh" else 6) if max_steps is None else max_steps
+        self.max_steps = (12 if self.locale == "zh" else 6) if max_steps is None else max_steps
         self.usd_to_cny = usd_to_cny
         self.category_skus = category_skus
 
@@ -464,6 +464,8 @@ class ShoppingLeadAgent:
         previous_search = None
         grounding_retried = False
         consent_block: tuple[str, list[str]] | None = None
+        stagnant_steps = 0
+        previous_sig = None
 
         def status(stage, message, **extra):
             if on_event:
@@ -558,6 +560,8 @@ class ShoppingLeadAgent:
             else:
                 ordered_calls = indexed
             tool_contents: dict[int, str] = {}
+            step_errors: list[bool] = []
+            step_sig: list[tuple[str, str]] = []
             for call_idx, call in ordered_calls:
                 label = _TOOL_STATUS.get(call.name, f"正在调用 {call.name}...")
                 status("tool", label, tool=call.name)
@@ -621,6 +625,8 @@ class ShoppingLeadAgent:
                 event.summary = content[:200]
                 event.duration_ms = round((perf_counter() - started) * 1000)
                 tool_contents[call_idx] = content
+                step_errors.append(bool(event.error))
+                step_sig.append((call.name, _json(args) if isinstance(args, dict) else str(args)))
             for call_idx, call in indexed:
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": tool_contents[call_idx]})
             same = len(calls) == 1 and event.cache_hit and event.effective_filters == previous_search
@@ -629,8 +635,58 @@ class ShoppingLeadAgent:
             if repeated >= 2:
                 trace.append(TraceStep(step=step, kind="guard", name="duplicate_search"))
                 break
+            if self.locale == "zh":
+                sig = tuple(step_sig)
+                stagnant = (bool(step_errors) and all(step_errors)) or (sig == previous_sig)
+                stagnant_steps = stagnant_steps + 1 if stagnant else 0
+                previous_sig = sig
+                if stagnant_steps >= 2:
+                    trace.append(TraceStep(step=step, kind="guard", name="stagnation_breaker"))
+                    break
+                remaining = self.max_steps - step
+                if remaining == 2 and self.max_steps >= 3:
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "系统提示：本轮仅剩最后 2 次工具调用预算，请尽快完成必要试算"
+                            "（如多品类凑单调 estimate_bundle）或直接输出最终 JSON 答复。"
+                        ),
+                    })
         else:
             trace.append(TraceStep(step=step, kind="guard", name="max_steps"))
+
+        # Graceful tool-free wrap-up round (Anthropic commerce-agents / smolagents pattern):
+        # never leave answer=None when a guard stops the loop in zh mode.
+        if self.locale == "zh" and answer is None and not pending_quote:
+            status("thinking", "正在整理本轮核实结果并生成答复...")
+            wrap_started = perf_counter()
+            wrap_messages = [
+                *messages,
+                {
+                    "role": "user",
+                    "content": (
+                        "系统提示：本轮工具调用已结束（不再提供工具）。请严格基于以上已核实的工具结果，"
+                        "直接输出最终 JSON（{\"reply\":\"中文答复\",\"ask_attribute\":null,"
+                        "\"product_asins\":[],\"suggestions\":[]}）；若此前触发了 CONSENT_REQUIRED "
+                        "或信息不全，请用简洁中文反问确认并给出 2–3 条快捷选项，严禁编造未查到的商品编号或价格。"
+                    ),
+                },
+            ]
+            try:
+                wrap_resp = self.llm.chat(wrap_messages, tools=None)
+                answer = wrap_resp.content
+                trace.append(
+                    TraceStep(
+                        step=step + 1,
+                        kind="guard",
+                        name="graceful_wrap_up",
+                        usage=wrap_resp.usage,
+                        duration_ms=round((perf_counter() - wrap_started) * 1000),
+                        summary=(answer or "")[:200],
+                    )
+                )
+            except Exception:
+                pass
 
         selection = _finish(
             self.conn, answer, grounded, turn.resolve(ledger)[0], trace,
