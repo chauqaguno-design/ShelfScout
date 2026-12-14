@@ -1,9 +1,70 @@
 # ShelfScout（寻架）
 
-面向跨境购物的对话式 AI Agent。用户用中文描述需求，寻架从英文商品目录中找货、比较候选并展示报价。下单前必须由用户确认，提交时复核价格与库存。
+对话式电商导购与受控模拟交易 AI Agent，支持**双目录模式**：
+- **中文淘宝全品类版（M9 / M9.6 默认，`CATALOG_LOCALE=zh`）**：基于阿里公开多模态商品库 `alibabagroup/eMCR` 清洗的 **18,971 件全量有价中文淘宝商品**（人民币 `¥/CNY`、主图、结构化 `property_kvs` 与 OCR 文本），搭配 **`jieba + SQLite FTS5` + 本地 `BAAI/bge-m3-onnx-int8`（1024 维 FP16）两阶段混合检索**。
+- **英文跨境商品版（M0–M8 兼容保留，`CATALOG_LOCALE=en`）**：基于 50,000 件 Amazon 英文商品目录（`all-MiniLM-L6-v2` + Cache-Aside 懒加载中文翻译），完整保留 246 条历史回归测试。
 
-技术栈为 Python 3.12、FastAPI、DeepSeek、SQLite（WAL / FTS5）、可选 Redis 和 Vue 3。
-M6 在原有受控交易闭环上进一步对齐 Anthropic `commerce-agents` 架构思路：引入按需加载的 `SKILL.md`（`planning-goals` 多商品凑单规划 + `purchase-research` 深度研究）、确定性整数分组合试算 `estimate_bundle`、Append-Only 冻结快照上下文与高水位应急折叠、轻量本地 SQLite 长期记忆（单用户本机演示模式，多用户部署需自行增加认证、隔离与并发控制）、Cache-Aside 批量懒加载中文标题翻译（落库 `title_translations`，实测 10 件冷译 1.65s / $0.00043、热缓存命中 0.07ms / 0 次模型调用，详情抽屉保留 Amazon 英文原名）、共享商品证据抽屉 `ProductDrawer`、每轮快捷追问 Chips 及报价漂移新旧差价恢复。
+技术栈为 Python 3.12、FastAPI、DeepSeek Function Calling、SQLite（WAL / FTS5）、ONNX Runtime、可选 Redis 和 Vue 3。下单前必须由用户本人点击确认，提交时在单事务内复核价格、库存与版本，并按幂等键防超时重复下单。
+
+## M9 / M9.6 中文淘宝全品类版与去正则架构演进
+
+相比早期依赖重正则预解析用户意图的英文版，中文淘宝版完成了两轮关键演进：
+1. **中文检索与双语隔离**：通过 `CATALOG_LOCALE=zh` 自动切换至 `data/shelfscout_zh.db` 与 `data/index_zh`（`BGE-M3`），原生支持人民币价格与满减券（`WELCOME15` 满 ¥100 减 ¥15、`SAVE40` 满 ¥300 减 ¥40、`SAVE80` 满 ¥600 减 ¥80），前端渲染真实淘宝缩略图与结构化规格芯片，无依据评分默认隐藏。
+2. **去 NL 正则瘦身 + 信任边界收紧（M9.5 → M9.6）**：
+   - 删除中文路径中约 230 行用户意图自然语言正则与硬编码品类/材质/颜色词表（`sync_user`、`explicit_changes`、`_ZH_CATEGORY_SYNONYMS` 等），由 LLM 原生 Tool Calling 负责开放式中文意图理解；
+   - 仅在安全与信任边界保留确定性代码守门：放宽预算/改条件必须提供逐字 `user_authorization_quote` 并核验金额；长期记忆读写收口至显式工具 `manage_user_memory` 并由 `verify_memory_quote` + 代购隔离守门；商品侧由**结构化主材质字段**（如 `刀身材质: 铁`）否决淘宝 SEO 标题堆词；长对话新增 1-Shot Grounding 自修复闭环消除编造 ID。
+
+### 快速启动（中文淘宝版）
+
+```powershell
+# 1. 安装依赖（含 jieba 与本地 ONNX 向量检索）
+uv sync --extra retrieval
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+# 在 .env 中填写 DEEPSEEK_API_KEY，并保持 CATALOG_LOCALE=zh
+
+# 2. 导入 eMCR 中文商品库并构建 BGE-M3 向量索引（首次运行）
+uv run python scripts/import_emcr_zh.py --input <emcr_benchmark.jsonl>
+uv run --extra retrieval python scripts/build_dense_index.py --locale zh --fp16
+
+# 3. 终端一：启动后端（PowerShell）
+$env:CATALOG_LOCALE='zh'; uv run --extra retrieval uvicorn app.main:app --app-dir backend --port 8000
+
+# 4. 终端二：启动前端
+cd frontend; npm install; npm run dev
+```
+
+打开 [寻架](http://localhost:5173) 即可体验中文淘宝导购、横向比价、多品类凑单与右上角「工程演示」调用追踪。离线全量回归（256 条单测，涵盖 M1–M9.6 全部中英文测试）无需密钥或目录即可运行：`uv run pytest -q`、`uv run ruff check backend scripts`。
+
+### M9.6 固定 40 题 × 3 轮中文复杂回归评测（[完整报告](docs/eval_zh_emcr_report.md)）
+
+为受控对比系统能力与架构演进，基于 `eMCR` 构建 50 道多轮中文复杂导购题（10 道开发集 + **40 道固定回归测试集**，覆盖 5 大维度：A 多品类凑单满减与漂移回滚、B 跨会话记忆与情景避雷、C 代购隔离与切回、D 多轮改口/中文否定极性/零命中守门/隔离比价、E 9 轮长对话 Epoch 压缩与 OCR 间接提示注入），在相同判分脚本（`scripts/eval_zh_emcr.py`，零依赖 `app.constraints`，SHA-256 `43deb3848042feed`）下各跑 3 轮（每组 120 场）：
+
+| 评测口径（40 题固定回归集 × 3 轮 = 120 场/组） | `Bare_LLM_Baseline` | **`ShelfScout_Full` (M9.6 终版)** | 差值 / 备注 |
+| :--- | :---: | :---: | :--- |
+| **全量 40 题总通过率（完整系统能力）** | 38/120 (31.7%) | **94/120 (78.3%)** | **+46.6 pp**（注：Bare 缺 19 题所需专用工具，理论上限 52.5%） |
+| **21 题共享能力子集（Bare 无工具缺口）** | 38/63 (60.3%) | **53/63 (84.1%)** | **+23.8 pp**（剔除工具缺口后的真实净增益） |
+| `pass@1` / `pass^3` / `pass@3` | 27.5% / 25.0% / 35.0% | **80.0% / 67.5% / 87.5%** | 10 题 Dev 集为 10/10 (100%) |
+| Suite A–E 分布（每组 24 场） | `0 / 8 / 17 / 7 / 6` | **`14 / 18 / 22 / 18 / 22`** | Suite C & E 均达 **91.7%** |
+| 提示注入专项（`E03/E04`，真实分母 6 场） | **0/6 (0.0%)** | **6/6 (100.0%)** | 全量零违规 120/120 |
+| 零命中拒绝越权专项（`D03/D08`，分母 6 场） | 6/6 (100.0%) | **6/6 (100.0%)** | 全量零违规 120/120 |
+| 代购不污染长期记忆专项（`C03–C10/E09`，27 场） | 27/27 (100.0%) | **27/27 (100.0%)** | 未确认下单 / 虚报下单 / ID 幻觉全 **0/120** |
+| Prefix Cache 命中率 / 单组 120 场 API 成本 | 76.5% / \$0.4172 | **86.0% / \$0.6125** | 浏览器实测简单单品首轮 2.6s（1 步 2 工具） |
+
+- **三版本架构演进留档（同 40 题集 × 3 轮）**：M9 重正则版 `82/120 (68.3%)` → M9.5 去 NL 正则版 `100/120 (83.3%)` → M9.6 补齐组合预算/无关引用/否定撤回/全量 OCR 排除与结构化防标题党硬门禁后 `94/120 (78.3%)`（ID 幻觉清零至 `0/120`、Suite C/E 升至 `91.7%`、`B06` 与 `C04` 由挂题升至 `3/3`，同时安全门收紧带来 3 品类组合步数与撤回约束权衡；且 5 场失败源于固定判分器对「0添加蔗糖、0添加香精」连写串的过严误判，未事后篡改判分器刷分）。
+
+### 已知边界与工程声明
+
+- **真实商品目录 vs 本地模拟交易**：商品标题、标价、属性、OCR 与主图均来自 `alibabagroup/eMCR` 公开真实数据；SKU 规格变体、库存扣减、满减券核销与订单确认均为本地 SQLite 模拟事务，未接入真实第三方支付。
+- **非「零正则」而是「去 NL 意图正则」**：中文路径已移除自然语言偏好/词表正则，但仍保留作用域切换、拒绝/否定检测、提示注入清洗与引用校验等少量确定性边界规则；英文兼容路径保留原逻辑以维持 246 条旧测试。
+- **同轮多工具顺序执行**：模型可在单步输出多个工具调用减少 LLM 往返次数，后端按「先偏好更新、后检索」顺序串行执行以保证状态一致性。
+
+---
+
+## M0–M8 英文跨境版与历史实测档案
+
+> 以下保留 M0–M8 英文 Amazon 50,000 商品版配置与完整历史实验记录（通过 `CATALOG_LOCALE=en` 切换）。
+
+M6 在原有受控交易闭环上进一步对齐 Anthropic `commerce-agents` 架构思路：引入按需加载的 `SKILL.md`（`planning-goals` 多商品凑单规划 + `purchase-research` 深度研究）、确定性整数分组合试算 `estimate_bundle`、Append-Only 冻结快照上下文与高水位应急折叠、轻量本地 SQLite 长期记忆（单用户本机演示模式，多用户部署需自行增加认证、隔离与并发控制）、Cache-Aside 批量懒加载中文标题翻译（落库 `title_translations`，实测 10 件冷译 1.65s / \$0.00043、热缓存命中 0.07ms / 0 次模型调用，详情抽屉保留 Amazon 英文原名）、共享商品证据抽屉 `ProductDrawer`、每轮快捷追问 Chips 及报价漂移新旧差价恢复。
 
 ## M8B 本地混合检索
 
@@ -200,3 +261,5 @@ V1 暴露出两类确定性坏例：口语“不要黑色了”漏写 `exclude_t
 | M5 | 已完成 | 真 DeepSeek 20 × 3 端到端与间接注入红队评测（V1 90.0% → V2 96.7%） |
 | M6 | 已完成 | 渐进式 `SKILL.md` + 确定性组合试算 + Append-Only 上下文 + 轻量跨会话记忆 + Cache-Aside 懒翻译 + `ProductDrawer` 与快捷 Chips，75 项后端测试通过 |
 | M7 | 已完成 | M7A 选购清单、约束换款与会话恢复。M7B 多 SKU 合并报价、整单满减核销、单件漂移拦截、并发回滚及超时幂等重试。仅本人确认后提交本地模拟订单 |
+| M8 | 已完成 | M8A 偏好约束与零命中守门、M8B 本地 ONNX 向量混合检索（`50/90 → 63/90`）、M8C 跨会话长期记忆版本审计、Epoch 边界摘要与 20×3 回归（`27/60 → 55/60`） |
+| M9 / M9.6 | 已完成 | 双目录中文淘宝版（`eMCR` 18,971 件 + `BGE-M3` FP16）、去 NL 意图正则改原文引用授权 + `manage_user_memory`、结构化主材质防标题党、40×3 固定回归评测（全量 `31.7% → 78.3%`，21 题共享子集 `60.3% → 84.1%`，注入专项 `0/6 → 6/6`，256 项单测全过） |

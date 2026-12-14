@@ -9,8 +9,10 @@ class ProductRecord(BaseModel):
     title: str
     title_zh: str | None = None
     summary_zh: str | None = None
+    currency: Literal["USD", "CNY"] = "USD"
     price_usd: float | None = None
     price_cny: float | None = None
+    image_url: str = ""
     store: str = ""
     categories: list[str] = Field(default_factory=list)
     features: list[str] = Field(default_factory=list)
@@ -18,6 +20,10 @@ class ProductRecord(BaseModel):
     details: dict[str, Any] = Field(default_factory=dict)
     average_rating: float | None = None
     rating_number: int = 0
+
+    @property
+    def catalog_price(self) -> float | None:
+        return self.price_cny if self.currency == "CNY" else self.price_usd
 
 
 class CatalogCoverageStats(BaseModel):

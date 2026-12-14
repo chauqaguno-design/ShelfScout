@@ -11,15 +11,18 @@ from typing import Literal
 import numpy as np
 from app.constraints import (
     Verdict,
+    _ZH_MORPH,
+    _zh_compound_material_head,
     category_words,
     checks_accessories,
+    has_cjk,
     is_accessory,
     normalize,
     record_rejection,
     validate_candidate,
 )
-from app.dense import DenseCatalogIndex, OnnxCrossEncoder, product_doc
-from app.db import row_to_product
+from app.dense import DenseCatalogIndex, OnnxCrossEncoder, product_doc, product_doc_zh
+from app.db import detect_catalog_locale, row_to_product, tokenize_zh
 from app.schemas import (
     AttributeSpread,
     ProductRecord,
@@ -30,10 +33,22 @@ from app.schemas import (
 )
 
 _BM25 = "bm25(products_fts, 0.0, 6.0, 4.0, 2.5, 2.5, 1.5, 1.0)"
+_ZH_STOPWORDS = {
+    "的", "了", "吗", "呢", "吧", "啊", "帮", "帮我", "给我", "想要", "想买", "想", "买",
+    "买个", "找", "找个", "挑", "一款", "一个", "一件", "一双", "一下", "以内", "以下",
+    "左右", "预算", "人民币", "元", "块", "不要", "排除", "拒绝", "避开", "推荐", "什么",
+    "比较", "对比", "好用", "不错", "适合", "用来", "用于", "或者", "还是", "以及",
+}
 
 
 def _tokens(query: str) -> list[str]:
     # Only quoted word tokens reach MATCH, never user operators or punctuation.
+    if has_cjk(query):
+        segmented = tokenize_zh(query)
+        raw = [w for w in re.findall(r"[^\W_]+", segmented.casefold()) if w not in _ZH_STOPWORDS]
+        long_words = [w for w in raw if len(w) >= 2 or w.isascii()]
+        words = dict.fromkeys(long_words or raw)
+        return [f'"{word}"' for word in words]
     words = dict.fromkeys(re.findall(r"[^\W_]+", query.casefold()))
     return [f'"{word}"' for word in words]
 
@@ -47,13 +62,13 @@ def rrf_fuse(ranked_lists: list[list[str]], k: int = 60) -> list[tuple[str, floa
     return sorted(scores.items(), key=lambda pair: -pair[1])
 
 
-def _conditions(filters: SearchFilters) -> tuple[str, list]:
+def _conditions(filters: SearchFilters, *, price_col: str = "price_usd") -> tuple[str, list]:
     clauses, params = [], []
     if filters.min_price_usd is not None or filters.max_price_usd is not None:
-        clauses.append("price_usd IS NOT NULL")
+        clauses.append(f"{price_col} IS NOT NULL")
     for comparison, value in (
-        ("price_usd >= ?", filters.min_price_usd),
-        ("price_usd <= ?", filters.max_price_usd),
+        (f"{price_col} >= ?", filters.min_price_usd),
+        (f"{price_col} <= ?", filters.max_price_usd),
         ("average_rating >= ?", filters.min_rating),
     ):
         if value is not None:
@@ -74,18 +89,26 @@ def _conditions(filters: SearchFilters) -> tuple[str, list]:
                 params.extend([term, term])
     # A cheap positive prefilter only. Negations, word boundaries and categories
     # require the same evidence check for ordinary results and relaxation counts.
-    for term in (filters.material, filters.color, *filters.must_include):
+    for idx, term in enumerate((filters.material, filters.color, *filters.must_include)):
         if term and normalize(term):
-            word = normalize(term).split()[-1]
+            norm = normalize(term)
+            if has_cjk(norm):
+                if norm in _ZH_MORPH:
+                    continue
+                if idx == 0 and (head := _zh_compound_material_head(norm)):
+                    if head in _ZH_MORPH:
+                        continue
+                    norm = head
+            word = norm.split()[-1]
             if word != "grey":
                 clauses.append("(p.raw_text = '' OR instr(casefold(p.raw_text), ?) > 0)")
                 params.append(word)
     return " AND ".join(clauses), params
 
 
-def _eligible(conn, filters, rejected):
+def _eligible(conn, filters, rejected, *, price_col: str = "price_usd"):
     """None denotes the entire catalog. An empty set always means no results."""
-    where, params = _conditions(filters)
+    where, params = _conditions(filters, price_col=price_col)
     evidence = any(
         (
             filters.category,
@@ -186,9 +209,11 @@ def search_products(
     fusion_mode: str = "two_stage",
     channels: Literal["hybrid", "bm25", "lexical", "dense"] = "hybrid",
 ) -> SearchResponse:
+    locale = detect_catalog_locale(conn)
+    price_col = "price_cny" if locale == "zh" else "price_usd"
     times = dict.fromkeys(("filter_ms", "fts_ms", "embed_ms", "dense_ms", "rerank_ms"), 0.0)
     start = perf_counter()
-    eligible, count = _eligible(conn, filters, rejected)
+    eligible, count = _eligible(conn, filters, rejected, price_col=price_col)
     times["filter_ms"] = (perf_counter() - start) * 1000
     tokens = _tokens(filters.query)
     strict, broad, semantic = [], [], []
@@ -240,8 +265,9 @@ def search_products(
     if rerank and pool:
         start = perf_counter()
         head = pool[:20]
+        doc_fn = product_doc_zh if locale == "zh" else product_doc
         docs = [
-            product_doc(p.title, p.categories, p.store, p.features, p.details)
+            doc_fn(p.title, p.categories, p.store, p.features, p.details)
             for p in (products[a] for a, _ in head)
         ]
         try:
@@ -294,7 +320,7 @@ def search_products(
     )
 
 
-def _alternatives(filters: SearchFilters) -> Iterator[tuple[str, str, object]]:
+def _alternatives(filters: SearchFilters, *, currency: str = "USD") -> Iterator[tuple[str, str, object]]:
     for field, value in filters.model_dump(exclude_none=True).items():
         if isinstance(value, list):
             for term in dict.fromkeys(value):
@@ -306,7 +332,7 @@ def _alternatives(filters: SearchFilters) -> Iterator[tuple[str, str, object]]:
         else:
             if field == "max_price_usd" and value > 0:
                 higher = value * 1.5
-                yield field, f"Raise maximum price to USD {higher:.2f}", higher
+                yield field, f"Raise maximum price to {currency} {higher:.2f}", higher
             yield field, f"Drop {field}", None
 
 
@@ -314,10 +340,13 @@ def relax_constraints(
     conn: sqlite3.Connection, filters: SearchFilters, *, sample_k: int = 3
 ) -> list[RelaxationOption]:
     """Test independent alternatives without applying any to the original results."""
+    locale = detect_catalog_locale(conn)
+    price_col = "price_cny" if locale == "zh" else "price_usd"
+    currency = "CNY" if locale == "zh" else "USD"
     options = []
-    for field, description, value in _alternatives(filters):
+    for field, description, value in _alternatives(filters, currency=currency):
         relaxed = filters.model_copy(update={field: value})
-        eligible, count = _eligible(conn, relaxed, None)
+        eligible, count = _eligible(conn, relaxed, None, price_col=price_col)
         if not count:
             continue
         ranked = rrf_fuse(_lexical(conn, _tokens(relaxed.query), eligible, limit=None))
@@ -349,23 +378,35 @@ def _attributes(product: ProductRecord) -> dict:
         match = pattern.search(text)
         return match.group() if match else None
 
-    price = product.price_usd
+    price = product.catalog_price
     budget = None
     if price is not None:
-        budget = "under $25" if price < 25 else "$25–49.99" if price < 50 else "$50+"
+        if product.currency == "CNY":
+            budget = "100元以内" if price < 100 else "100–300元" if price < 300 else "300元以上"
+        else:
+            budget = "under $25" if price < 25 else "$25–49.99" if price < 50 else "$50+"
     return {
-        "material": details.get("material") or details.get("fabric type") or extract(_MATERIAL),
-        "color": details.get("color") or extract(_COLOR),
-        "brand": details.get("brand") or details.get("brand name") or product.store,
+        "material": (
+            details.get("material")
+            or details.get("fabric type")
+            or details.get("材质")
+            or details.get("刀身材质")
+            or details.get("面料")
+            or extract(_MATERIAL)
+        ),
+        "color": details.get("color") or details.get("颜色") or details.get("颜色分类") or extract(_COLOR),
+        "brand": details.get("brand") or details.get("brand name") or details.get("品牌") or product.store,
         "budget": budget,
         "category": product.categories[-1] if product.categories else None,
         "feature": (
             details.get("special feature")
             or details.get("feature")
+            or details.get("功能")
+            or details.get("功效")
             or next(iter(product.features), None)
         ),
-        "size": details.get("size"),
-        "style": details.get("style"),
+        "size": details.get("size") or details.get("尺码") or details.get("适用人群"),
+        "style": details.get("style") or details.get("风格"),
     }
 
 

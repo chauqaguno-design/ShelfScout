@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { swap } from '../api'
+import { nativePrice, swap } from '../api'
 import type { Candidate, ProductRecord, Replacement, Selection, SwapGoal, SwapRequest } from '../types'
 
 const props = defineProps<{
@@ -13,8 +13,12 @@ const emit = defineEmits<{
   inspect: []; toggle: []; list: []; replace: [change: Replacement]
 }>()
 const p = computed(() => props.product)
+const isCny = computed(() => p.value.currency === 'CNY')
+const sym = computed(() => isCny.value ? '¥' : '$')
+const imgErr = ref(false)
 const variant = computed(() => props.selection?.skus.find(s => s.sku_id === props.selection?.sku_id))
-const unitPrice = computed(() => props.shortlist && variant.value ? variant.value.price_cents / 100 : p.value.price_usd)
+const basePrice = computed(() => nativePrice(p.value))
+const unitPrice = computed(() => props.shortlist && variant.value ? variant.value.price_cents / 100 : basePrice.value)
 function choose(sku_id: string, quantity: number) {
   const skus = props.selection?.skus
   const sku = skus?.find(s => s.sku_id === sku_id)
@@ -22,8 +26,12 @@ function choose(sku_id: string, quantity: number) {
 }
 const brief = computed(() => {
   if (p.value.summary_zh) return p.value.summary_zh
-  const text = p.value.categories.at(-1) || p.value.features[0]
+  const text = isCny.value ? p.value.categories.slice(-2).join(' › ') : (p.value.categories.at(-1) || p.value.features[0])
   return text ? text.slice(0, 65) + (text.length > 65 ? '…' : '') : '暂无更多商品说明'
+})
+const specChips = computed(() => {
+  if (!isCny.value) return []
+  return p.value.features.slice(0, 3).map(f => f.length > 22 ? f.slice(0, 22) + '…' : f)
 })
 const request = ref<SwapRequest>()
 const candidates = ref<Candidate[]>([])
@@ -34,7 +42,7 @@ function close() {
   candidates.value = []
   message.value = ''
 }
-watch(() => props.product, close)
+watch(() => props.product, () => { imgErr.value = false; close() })
 async function find(goal: SwapGoal) {
   close()
   request.value = { parent_asin: p.value.parent_asin, goal, exclude_asins: props.exclude }
@@ -51,25 +59,31 @@ async function find(goal: SwapGoal) {
 }
 function delta(n: number | null, money = false) {
   if (n == null) return '无法比较'
-  return (n < 0 ? '−' : n > 0 ? '+' : '') + (money ? '$' : '') + Math.abs(n).toFixed(money ? 2 : 1)
+  return (n < 0 ? '−' : n > 0 ? '+' : '') + (money ? sym.value : '') + Math.abs(n).toFixed(money ? 2 : 1)
 }
 </script>
 
 <template>
   <article class="product">
-    <div>
-      <button class="title-link" @click="emit('inspect')">{{ p.title_zh || p.title }}</button>
-      <small>{{ p.store || '店铺未标注' }}</small>
+    <div class="product-head">
+      <img v-if="p.image_url && !imgErr" :src="p.image_url" :alt="p.title" loading="lazy" class="thumb" @error="imgErr = true"/>
+      <div class="product-title-col">
+        <button class="title-link" @click="emit('inspect')">{{ p.title_zh || p.title }}</button>
+        <small>{{ p.store || '店铺未标注' }}<template v-if="isCny && p.details['品牌']"> · {{ p.details['品牌'] }}</template></small>
+      </div>
     </div>
-    <b v-if="unitPrice != null" class="price">${{ unitPrice.toFixed(2) }}
-      <small v-if="p.price_cny != null && unitPrice === p.price_usd">≈ ¥{{ p.price_cny.toFixed(2) }}</small>
+    <b v-if="unitPrice != null" class="price">{{ sym }}{{ unitPrice.toFixed(2) }}
+      <small v-if="!isCny && p.price_cny != null && unitPrice === p.price_usd">≈ ¥{{ p.price_cny.toFixed(2) }}</small>
     </b>
     <small v-else>暂无标价，不可下单</small>
-    <small class="row"><Icon name="star"/>{{ p.average_rating ?? '暂无评分' }} · {{ p.rating_number }} 条评价
+    <div v-if="isCny && specChips.length" class="row spec-chips">
+      <span v-for="chip in specChips" :key="chip" class="tag neutral">{{ chip }}</span>
+    </div>
+    <small v-else-if="!isCny" class="row"><Icon name="star"/>{{ p.average_rating ?? '暂无评分' }} · {{ p.rating_number }} 条评价
       <span v-if="p.rating_number > 0 && p.rating_number < 15" class="risk">⚠ 评价样本较少</span>
     </small>
     <p class="brief">{{ brief }}</p>
-    <template v-if="shortlist && p.price_usd != null">
+    <template v-if="shortlist && basePrice != null">
       <div v-if="selection" class="row variant">
         <select :value="selection.sku_id" :disabled="busy" aria-label="模拟规格"
           @change="choose(($event.target as HTMLSelectElement).value, selection.quantity)">
@@ -99,16 +113,16 @@ function delta(n: number | null, money = false) {
       </button>
     </div>
     <div class="row swaps">
-      <button class="link" :disabled="busy || p.average_rating == null" @click="find('higher_rating')">换评分更高</button>
-      <button class="link" :disabled="busy || p.price_usd == null" @click="find('lower_price')">换更便宜</button>
+      <button v-if="!isCny" class="link" :disabled="busy || p.average_rating == null" @click="find('higher_rating')">换评分更高</button>
+      <button class="link" :disabled="busy || basePrice == null" @click="find('lower_price')">换更便宜</button>
     </div>
     <div v-if="request" class="alternatives" aria-live="polite">
       <div class="row spread"><strong>同类替代款</strong><button class="link" @click="close">收起</button></div>
       <p v-if="message">{{ message }}</p>
       <div v-for="c in candidates" :key="c.parent_asin" class="candidate">
         <strong>{{ c.title_zh || c.title }}</strong>
-        <div>${{ c.price_usd?.toFixed(2) }} · 评分 {{ c.average_rating ?? '暂无' }} · {{ c.rating_number }} 条评价</div>
-        <div>价格变化 {{ delta(c.price_delta_usd, true) }} · 评分变化 {{ delta(c.rating_delta) }}</div>
+        <div>{{ sym }}{{ nativePrice(c)?.toFixed(2) }}<template v-if="!isCny"> · 评分 {{ c.average_rating ?? '暂无' }} · {{ c.rating_number }} 条评价</template><template v-else> · {{ c.store }}</template></div>
+        <div>价格变化 {{ delta(c.price_delta_usd, true) }}<template v-if="!isCny"> · 评分变化 {{ delta(c.rating_delta) }}</template></div>
         <small>已保留约束 · {{ c.preserved_constraints.join(' / ') }}</small>
         <button :disabled="busy" @click="emit('replace', { ...request, replacement_asin: c.parent_asin })">替换此款</button>
       </div>

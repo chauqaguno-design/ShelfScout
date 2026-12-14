@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { confirmCheckout, couponRule, newId, usd } from '../api'
+import { confirmCheckout, couponRule, money, nativePrice, newId } from '../api'
 import type { ConfirmOrderResult, ProductRecord, QuoteCardData } from '../types'
 
-const props = defineProps<{ card: QuoteCardData; rate?: number; disabled: boolean; current: boolean; engineering: boolean }>()
+const props = defineProps<{ card: QuoteCardData; rate?: number; currency?: 'USD' | 'CNY'; disabled: boolean; current: boolean; engineering: boolean }>()
+const cur = computed<'USD' | 'CNY'>(() => props.currency ?? 'USD')
+const isCny = computed(() => cur.value === 'CNY')
+const sym = computed(() => isCny.value ? '¥' : '$')
+const fmt = (cents: number) => money(cents, cur.value)
 const emit = defineEmits<{
   confirmed: []
   pickSubstitute: [sku: string, product: ProductRecord]
@@ -17,7 +21,7 @@ const emit = defineEmits<{
 const { quote, product, sku, items } = props.card
 const multiple = items.length > 1
 const simulate = ref(false)
-const couponLabel = couponRule(props.card.coupon_title, quote.coupon_code)
+const couponLabel = computed(() => couponRule(props.card.coupon_title, quote.coupon_code, cur.value))
 const storageKey = 'shelfscout_quote_' + quote.quote_id
 const idempotencyKey = sessionStorage.getItem(storageKey) || newId()
 sessionStorage.setItem(storageKey, idempotencyKey)
@@ -101,8 +105,8 @@ async function submit(simulate = false) {
             </button>
             <small>{{ line.color }} · {{ line.size }}<template v-if="engineering"> · {{ line.sku_id }}</template></small>
           </td>
-          <td>{{ usd(line.unit_price_cents) }} × {{ line.quantity }}</td>
-          <td><b>{{ usd(line.line_subtotal_cents) }}</b></td>
+          <td>{{ fmt(line.unit_price_cents) }} × {{ line.quantity }}</td>
+          <td><b>{{ fmt(line.line_subtotal_cents) }}</b></td>
         </tr>
       </tbody>
     </table>
@@ -111,17 +115,17 @@ async function submit(simulate = false) {
       <small><template v-if="engineering">SKU {{ quote.sku_id }} · </template>{{ sku?.color }} / {{ sku?.size }} · 库存 {{ sku?.stock ?? '未知' }}</small>
     </template>
     <div class="breakdown">
-      <div>商品小计 <span v-if="!multiple">{{ usd(items[0].unit_price_cents) }} × {{ quote.quantity }}</span><b>{{ usd(quote.subtotal_cents) }}</b></div>
-      <div>{{ couponLabel }}<b>− {{ usd(quote.discount_cents) }}</b></div>
-      <div>实付<b class="price">{{ usd(quote.final_price_cents) }}
-        <small v-if="rate">≈ ¥{{ (quote.final_price_cents * rate / 100).toFixed(2) }}</small></b></div>
+      <div>商品小计 <span v-if="!multiple">{{ fmt(items[0].unit_price_cents) }} × {{ quote.quantity }}</span><b>{{ fmt(quote.subtotal_cents) }}</b></div>
+      <div>{{ couponLabel }}<b>− {{ fmt(quote.discount_cents) }}</b></div>
+      <div>实付<b class="price">{{ fmt(quote.final_price_cents) }}
+        <small v-if="rate && !isCny">≈ ¥{{ (quote.final_price_cents * rate / 100).toFixed(2) }}</small></b></div>
     </div>
     <div v-if="current && !expired && !retry" class="row spread">
       <small>报价有效至 {{ expiry.toLocaleTimeString('zh-CN', { hour12: false }) }}</small>
       <b class="tag" :class="{ warning: seconds <= 30 }">剩余 {{ countdown }}</b>
     </div>
     <div v-if="result?.ok && result.order" class="notice" role="status">
-      <strong>下单成功 · {{ usd(result.order.final_price_cents) }}</strong>
+      <strong>下单成功 · {{ fmt(result.order.final_price_cents) }}</strong>
       <span v-if="result.idempotent_replay" class="tag">已恢复原订单，未重复下单</span>
       <div>订单号 {{ result.order.order_id }}</div>
     </div>
@@ -132,8 +136,8 @@ async function submit(simulate = false) {
           <div><strong>{{ affected.product.title_zh || affected.product.title }} · {{ affected.color }} {{ affected.size }}</strong></div>
           <div class="row drift">
             <span v-if="currentSku.price_cents !== affected.unit_price_cents">
-              原报价 {{ usd(affected.unit_price_cents) }} → 当前价 {{ usd(currentSku.price_cents) }}
-              （{{ currentSku.price_cents > affected.unit_price_cents ? '+' : '−' }}{{ usd(Math.abs(currentSku.price_cents - affected.unit_price_cents)) }}）
+              原报价 {{ fmt(affected.unit_price_cents) }} → 当前价 {{ fmt(currentSku.price_cents) }}
+              （{{ currentSku.price_cents > affected.unit_price_cents ? '+' : '−' }}{{ fmt(Math.abs(currentSku.price_cents - affected.unit_price_cents)) }}）
             </span>
             <span v-if="currentSku.stock < affected.quantity">
               {{ currentSku.stock === 0 ? '已售罄' : '库存不足' }} · 需 {{ affected.quantity }} 件，库存
@@ -154,9 +158,9 @@ async function submit(simulate = false) {
       <div v-if="result.substitutes.length" class="products">
         <article v-for="p in result.substitutes" :key="p.parent_asin" class="product">
           <button class="title-link" @click="emit('inspectProduct', p.parent_asin)">{{ p.title_zh || p.title }}</button>
-          <small>{{ p.store }} · 评分 {{ p.average_rating ?? '暂无' }} · {{ p.parent_asin }}</small>
-          <b class="price">{{ p.price_usd == null ? '暂无标价' : '$' + p.price_usd.toFixed(2) }}
-            <small v-if="p.price_cny != null">≈ ¥{{ p.price_cny.toFixed(2) }}</small></b>
+          <small>{{ p.store }}<template v-if="!isCny"> · 评分 {{ p.average_rating ?? '暂无' }}</template> · {{ p.parent_asin }}</small>
+          <b class="price">{{ nativePrice(p) == null ? '暂无标价' : sym + nativePrice(p)!.toFixed(2) }}
+            <small v-if="!isCny && p.price_cny != null">≈ ¥{{ p.price_cny.toFixed(2) }}</small></b>
           <button v-if="affected" :disabled="locked" @click="emit('pickSubstitute', affected.sku_id, p)">改选该件平替并重算</button>
         </article>
       </div>

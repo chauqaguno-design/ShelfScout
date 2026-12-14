@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { couponRule, getProductDetail, usd } from '../api'
+import { couponRule, getProductDetail, money, nativePrice } from '../api'
 import type { CompareItem, DriftResult, ProductRecord, QuoteCardData, Replacement, Selection, Session, SkuQuantity, Tab } from '../types'
 import ProductCard from './ProductCard.vue'
 import QuoteCard from './QuoteCard.vue'
 
 const props = defineProps<{
-  session: Session; busy: boolean; engineering: boolean; rate?: number; card?: QuoteCardData; diff?: DriftResult
+  session: Session; busy: boolean; engineering: boolean; rate?: number; currency?: 'USD' | 'CNY'; card?: QuoteCardData; diff?: DriftResult
 }>()
+const cur = computed<'USD' | 'CNY'>(() => props.currency ?? 'USD')
+const isCny = computed(() => cur.value === 'CNY')
+const sym = computed(() => isCny.value ? '¥' : '$')
+const fmt = (cents: number) => money(cents, cur.value)
 const emit = defineEmits<{
   inspect: [asin: string]; list: [asin: string]; replace: [change: Replacement]; tab: [tab: Tab]
   send: [message: string]; submitting: [value: boolean]; closed: [committed: boolean]
@@ -21,7 +25,7 @@ const bundle = computed(() => stage.value.bundle_estimate)
 const selections = ref<Record<string, Selection>>({})
 const failures = ref(new Set<string>())
 const loading = new Set<string>()
-const pricedList = computed(() => stage.value.shortlist.filter(p => p.price_usd != null))
+const pricedList = computed(() => stage.value.shortlist.filter(p => nativePrice(p) != null))
 
 async function loadSkus(asin: string) {
   if (loading.has(asin)) return
@@ -69,14 +73,14 @@ const lines = computed(() => pricedList.value.map(p => {
   const sku = pick?.skus.find(s => s.sku_id === pick.sku_id)
   const quantity = pick?.quantity ?? 1
   return { sku_id: pick?.sku_id ?? '', quantity, valid: !!sku && sku.stock >= quantity && !failures.value.has(p.parent_asin),
-    cents: (sku?.price_cents ?? Math.round(p.price_usd! * 100)) * quantity }
+    cents: (sku?.price_cents ?? Math.round(nativePrice(p)! * 100)) * quantity }
 }))
 const count = computed(() => lines.value.reduce((sum, i) => sum + i.quantity, 0))
 const ready = computed(() => count.value > 0 && lines.value.every(i => i.valid))
 // Recalculate locally as quantities or simulated prices change. The server rechecks the quote.
 const bill = computed(() => {
   const summary = stage.value.shortlist_summary
-  if (lines.value.every((i, n) => i.quantity === 1 && i.cents === Math.round(pricedList.value[n].price_usd! * 100)))
+  if (lines.value.every((i, n) => i.quantity === 1 && i.cents === Math.round(nativePrice(pricedList.value[n])! * 100)))
     return summary
   const prices = lines.value.map(i => i.cents).sort((a, b) => b - a)
   const subtotal = prices.reduce((sum, n) => sum + n, 0)
@@ -107,9 +111,9 @@ watch([tab, () => stage.value.products, () => props.card], () => { pane.value?.s
 watch(() => stage.value.products, () => { selected.value = [] })
 const visible = computed(() => {
   if (tab.value === 'shortlist') return stage.value.shortlist
-  const items = stage.value.products.filter(p => !priced.value || p.price_usd != null)
+  const items = stage.value.products.filter(p => !priced.value || nativePrice(p) != null)
   if (sort.value === 'rating') items.sort((a, b) => (b.average_rating ?? -1) - (a.average_rating ?? -1))
-  if (sort.value === 'price') items.sort((a, b) => (a.price_usd ?? Infinity) - (b.price_usd ?? Infinity))
+  if (sort.value === 'price') items.sort((a, b) => (nativePrice(a) ?? Infinity) - (nativePrice(b) ?? Infinity))
   return items
 })
 function toggle(id: string) {
@@ -118,7 +122,7 @@ function toggle(id: string) {
   else if (ids.length < 4) ids.push(id)
 }
 const attributes = computed(() => new Set(report.value?.items.flatMap(item => Object.keys(item.attributes))))
-const price = (p: CompareItem) => parseFloat(p.price_display.replace(/^\$/, ''))
+const price = (p: CompareItem) => parseFloat(p.price_display.replace(/^[$¥￥]/, ''))
 const rating = (p: CompareItem) => parseFloat(p.rating_display)
 const lowest = computed(() => Math.min(...(report.value?.items.map(price).filter(Number.isFinite) ?? [])))
 const highest = computed(() => Math.max(...(report.value?.items.map(rating).filter(Number.isFinite) ?? [])))
@@ -151,22 +155,22 @@ const steps = [
             <h2><Icon name="ticket"/>可用优惠券</h2>
             <div class="tickets">
               <div v-for="c in session.active_coupons" :key="c.coupon_code" class="coupon">
-                <b>满 ${{ c.min_spend_cents / 100 }} 减 ${{ c.discount_cents / 100 }}</b>
+                <b>满 {{ sym }}{{ c.min_spend_cents / 100 }} 减 {{ sym }}{{ c.discount_cents / 100 }}</b>
                 <small>码 {{ c.coupon_code }}</small>
               </div>
             </div>
             <p v-if="!session.active_coupons.length">暂无可用优惠券</p>
-            <small>每笔订单限用一张。商品来自 Amazon 历史目录，规格、库存与交易均为本地模拟。</small>
+            <small>{{ isCny ? '每笔订单限用一张。商品来自阿里 eMCR 开源淘宝目录，规格、库存与交易均为本地模拟。' : '每笔订单限用一张。商品来自 Amazon 历史目录，规格、库存与交易均为本地模拟。' }}</small>
           </div>
         </div>
         <div v-else class="row spread filters">
           <label class="row"><input v-model="priced" type="checkbox">仅看有标价</label>
           <select v-model="sort" aria-label="推荐排序">
-            <option value="default">综合推荐</option><option value="rating">评分从高到低</option><option value="price">价格从低到高</option>
+            <option value="default">综合推荐</option><option v-if="!isCny" value="rating">评分从高到低</option><option value="price">价格从低到高</option>
           </select>
           <div v-if="selected.length" class="row selection">
             已选 {{ selected.length }} / 4
-            <button class="primary" :disabled="busy || selected.length < 2" @click="emit('send', '请横向对比 ' + selected.join('、') + ' 的价格、材质和评分')">开始对比</button>
+            <button class="primary" :disabled="busy || selected.length < 2" @click="emit('send', '请横向对比 ' + selected.join('、') + (isCny ? ' 的价格、品牌和规格材质' : ' 的价格、材质和评分'))">开始对比</button>
             <button @click="selected = []">清空</button>
           </div>
         </div>
@@ -183,7 +187,7 @@ const steps = [
               <tr><th>价格</th><td v-for="p in report.items" :key="p.parent_asin" :class="{ best: price(p) === lowest }">
                 {{ p.price_display }}<small v-if="price(p) === lowest">最低价</small>
               </td></tr>
-              <tr><th>评分</th><td v-for="p in report.items" :key="p.parent_asin" :class="{ best: rating(p) === highest }">
+              <tr v-if="!isCny"><th>评分</th><td v-for="p in report.items" :key="p.parent_asin" :class="{ best: rating(p) === highest }">
                 {{ p.rating_display }}<small v-if="rating(p) === highest">最高评分</small>
               </td></tr>
               <tr v-for="key in attributes" :key="key"><th>{{ key }}</th><td v-for="p in report.items" :key="p.parent_asin">{{ p.attributes[key] || '未标注' }}</td></tr>
@@ -200,7 +204,7 @@ const steps = [
       </template>
       <!-- Retain the local receipt or retry key while switching tabs. -->
       <div v-show="tab === 'shortlist'">
-        <QuoteCard v-if="card" :key="card.quote.quote_id" :card="card" :rate="rate" :disabled="busy"
+        <QuoteCard v-if="card" :key="card.quote.quote_id" :card="card" :rate="rate" :currency="cur" :disabled="busy"
           :engineering="engineering"
           :current="session.pending_quote?.quote.quote_id === card.quote.quote_id"
           @drift="loadSkus" @requote="generate(card.items)" @inspect-product="emit('inspect', $event)"
@@ -224,26 +228,26 @@ const steps = [
         <h3>清单试算与合并报价</h3>
         <small v-if="bill.missing_price_count">{{ bill.missing_price_count }} 件暂无标价，不参与试算和报价。</small>
         <div class="breakdown">
-          <div>商品小计<b>{{ usd(bill.subtotal_cents) }}</b></div>
-          <div>合并下单最优优惠<b>{{ couponRule(bill.bundle_coupon_title, bill.bundle_coupon_code) }}</b></div>
-          <div>合并预计实付<b class="price">{{ usd(bill.bundle_final_cents) }}
-            <small v-if="rate">≈ ¥{{ (bill.bundle_final_cents * rate / 100).toFixed(2) }}</small></b></div>
+          <div>商品小计<b>{{ fmt(bill.subtotal_cents) }}</b></div>
+          <div>合并下单最优优惠<b>{{ couponRule(bill.bundle_coupon_title, bill.bundle_coupon_code, cur) }}</b></div>
+          <div>合并预计实付<b class="price">{{ fmt(bill.bundle_final_cents) }}
+            <small v-if="rate && !isCny">≈ ¥{{ (bill.bundle_final_cents * rate / 100).toFixed(2) }}</small></b></div>
         </div>
         <div class="row spread">
-          <p v-if="bill.gap_cents">再凑 {{ usd(bill.gap_cents) }} 可享 {{ couponRule(bill.next_coupon_title, bill.next_coupon_code) }}</p>
-          <span v-if="lines.length > 1" class="tag">{{ extra > 0 ? '比拆单多省 ' + usd(extra) :
-            extra < 0 ? '拆单预计多省 ' + usd(-extra) : '与拆单优惠相同' }}</span>
+          <p v-if="bill.gap_cents">再凑 {{ fmt(bill.gap_cents) }} 可享 {{ couponRule(bill.next_coupon_title, bill.next_coupon_code, cur) }}</p>
+          <span v-if="lines.length > 1" class="tag">{{ extra > 0 ? '比拆单多省 ' + fmt(extra) :
+            extra < 0 ? '拆单预计多省 ' + fmt(-extra) : '与拆单优惠相同' }}</span>
         </div>
         <button class="primary" :disabled="busy || !ready" @click="generate(lines)">生成合并报价（{{ count }} 件）</button>
         <small>每单限用一张券。报价不预扣库存或券，确认时统一复核。</small>
         <details v-if="bundle">
           <summary>上次组合试算 · 仅作满减参考</summary>
           <button v-for="item in bundle.items" :key="item.parent_asin" class="bundle-item" @click="emit('inspect', item.parent_asin)">
-            <span>{{ item.title_zh || item.title }}</span><b>{{ usd(item.price_cents) }}</b>
+            <span>{{ item.title_zh || item.title }}</span><b>{{ fmt(item.price_cents) }}</b>
           </button>
           <small v-if="bundle.missing_price_asins.length">缺价未计入 · {{ bundle.missing_price_asins.join('、') }}</small>
-          <p>组合小计 {{ usd(bundle.subtotal_cents) }} · 满减 {{ usd(bundle.discount_cents) }} · 参考合计 {{ usd(bundle.final_price_cents) }}</p>
-          <p v-if="bundle.budget_usd != null">预算 ${{ bundle.budget_usd }} · {{ bundle.within_budget ? '已计价部分在预算内' : '超出预算' }}</p>
+          <p>组合小计 {{ fmt(bundle.subtotal_cents) }} · 满减 {{ fmt(bundle.discount_cents) }} · 参考合计 {{ fmt(bundle.final_price_cents) }}</p>
+          <p v-if="bundle.budget_usd != null">预算 {{ sym }}{{ bundle.budget_usd }} · {{ bundle.within_budget ? '已计价部分在预算内' : '超出预算' }}</p>
         </details>
       </section>
     </div>

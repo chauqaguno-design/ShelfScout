@@ -5,8 +5,8 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from app.constraints import normalize, validate_candidate
-from app.db import get_product, load_state, record_episode, row_to_product
+from app.constraints import has_cjk, normalize, validate_candidate
+from app.db import detect_catalog_locale, get_product, load_state, record_episode, row_to_product
 from app.preferences import active_preferences, filters_for, item_preferences
 from app.schemas import (
     SearchFilters,
@@ -26,17 +26,40 @@ class SimulatedPostCommitTimeout(RuntimeError):
     """The order is durable, but the caller did not receive its receipt."""
 
 
-def seed_default_coupons(conn):
+def seed_default_coupons(conn, *, locale: str | None = None):
+    loc = locale or detect_catalog_locale(conn)
+    if loc == "zh":
+        rows = [
+            ("WELCOME15", "满100减15", 10000, 1500),
+            ("SAVE40", "满300减40", 30000, 4000),
+            ("SAVE80", "满600减80", 60000, 8000),
+        ]
+    else:
+        rows = [
+            ("WELCOME5", "满15减3", 1500, 300),
+            ("SAVE10", "满30减5", 3000, 500),
+            ("SAVE20", "满80减15", 8000, 1500),
+        ]
     with conn:
         conn.executemany(
             """INSERT INTO coupons(coupon_code, title, min_spend_cents, discount_cents)
                VALUES (?, ?, ?, ?) ON CONFLICT(coupon_code) DO NOTHING""",
-            [("WELCOME5", "满15减3", 1500, 300), ("SAVE10", "满30减5", 3000, 500),
-             ("SAVE20", "满80减15", 8000, 1500)],
+            rows,
         )
 
 
 def _variants(product: ProductRecord, category_aware: bool):
+    if product.currency == "CNY":
+        text = " ".join([*product.categories, product.title])
+        if re.search(r"鞋|靴|拖鞋|凉鞋", text):
+            return [("BLK-41", "黑色", "41码"), ("BLK-42", "黑色", "42码"), ("WHT-41", "白色", "41码")]
+        if re.search(r"服饰|外套|卫衣|上衣|衬衫|裤|裙|T恤|羽绒|夹克|毛衣", text):
+            return [("BLK-M", "黑色", "M码"), ("BLK-L", "黑色", "L码"), ("WHT-L", "白色", "L码")]
+        if re.search(r"3C数码|电气与电子|小家电|大家电|耳机|键盘|鼠标|按摩仪|台灯|饮水机", text):
+            return [("STD-01", "标准款", "官方标配"), ("PRO-01", "升级款", "高配版"), ("WHT-01", "白色", "官方标配")]
+        if re.search(r"饮食|食品|饮料|冲饮|茶|咖啡|零食|麦片|保健", text):
+            return [("BOX-1", "标准装", "1盒/袋装"), ("BOX-2", "囤货装", "2盒/袋装")]
+        return [("STD-A", "经典款", "标准规格"), ("STD-B", "升级款", "标准规格")]
     if not category_aware:
         return [("BLK-M", "Black", "M"), ("BLK-L", "Black", "L"), ("GRY-M", "Grey", "M")]
     # The Amazon department name is shared by shirts, bags and footwear.
@@ -57,14 +80,15 @@ def ensure_skus_for_product(conn, parent_asin, *, category_aware: bool = False) 
         product = get_product(conn, parent_asin)
         if not product:
             raise ValueError("Product not found")
-        if product.price_usd is None:
+        price = product.catalog_price
+        if price is None:
             raise ValueError("该商品缺少有效价格，暂不支持报价下单")
         variants = _variants(product, category_aware)
         with conn:
             conn.executemany(
                 """INSERT INTO skus(sku_id, parent_asin, color, size, price_cents, stock)
                    VALUES (?, ?, ?, ?, ?, 5) ON CONFLICT(sku_id) DO NOTHING""",
-                [(f"{parent_asin}-{tag}", parent_asin, color, size, round(product.price_usd * 100))
+                [(f"{parent_asin}-{tag}", parent_asin, color, size, round(price * 100))
                  for tag, color, size in variants],
             )
         rows = conn.execute(query, (parent_asin,)).fetchall()
@@ -83,7 +107,7 @@ def _best_coupon(coupons, subtotal):
 
 
 def summarize_shortlist(conn, products):
-    prices = sorted((round(p.price_usd * 100) for p in products if p.price_usd is not None),
+    prices = sorted((round(p.catalog_price * 100) for p in products if p.catalog_price is not None),
                     reverse=True)
     subtotal = sum(prices)
     coupons = list_active_coupons(conn)
@@ -100,7 +124,7 @@ def summarize_shortlist(conn, products):
                 savings += min(price, coupon.discount_cents)
                 coupon.remaining_uses -= 1
                 break
-    reference = next((c for c in coupons if c.coupon_code == "SAVE20"), None)
+    reference = next((c for c in coupons if c.coupon_code in ("SAVE20", "SAVE80")), coupons[0] if coupons else None)
     return {
         "subtotal_cents": subtotal,
         "missing_price_count": len(products) - len(prices),
@@ -278,6 +302,17 @@ def _gender(product: ProductRecord) -> str | None:
 
 
 def _keywords(title):
+    if has_cjk(title):
+        chunks = re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}", title.casefold())
+        # Extract 2-char shingles for Chinese keyword overlap without external deps
+        grams = set()
+        for ch in chunks:
+            if has_cjk(ch):
+                for i in range(len(ch) - 1):
+                    grams.add(ch[i : i + 2])
+            else:
+                grams.add(ch)
+        return grams
     ignore = {"for", "the", "and", "with", "men", "women", "boy", "girl", "unisex",
               "black", "white", "grey", "blue", "new", "size", "pack"}
     return {word for w in re.findall("[a-z]{3,}", title.casefold())
@@ -309,24 +344,31 @@ def find_substitutes(
     source = get_product(conn, parent_asin)
     if not source or limit <= 0:
         return []
+    is_cny = source.currency == "CNY"
+    price_col = "p.price_cny" if is_cny else "p.price_usd"
+    source_price = source.catalog_price
     ledger = item_preferences(ledger or PreferenceLedger(), SearchFilters(query=source.title))
     category = source.categories[-1] if source.categories else None
     gender, words = _gender(source), _keywords(source.title)
     excluded = {parent_asin, *exclude_asins}
-    clauses, params = ["p.price_usd > 0"], []
+    clauses, params = [f"{price_col} > 0"], []
     for clause, value in [
-        ("p.price_usd <= ?", max_price_usd), ("p.price_usd <= ?", ledger.max_price_usd),
-        ("p.price_usd >= ?", ledger.min_price_usd), ("p.average_rating >= ?", ledger.min_rating),
+        (f"{price_col} <= ?", max_price_usd), (f"{price_col} <= ?", ledger.max_price_usd),
+        (f"{price_col} >= ?", ledger.min_price_usd), ("p.average_rating >= ?", ledger.min_rating),
     ]:
         if value is not None:
             clauses.append(clause)
             params.append(value)
     if goal == "higher_rating":
+        if source.average_rating is None:
+            return []
         clauses.append("p.average_rating > ?")
         params.append(source.average_rating)
     elif goal == "lower_price":
-        clauses.append("p.price_usd < ?")
-        params.append(source.price_usd)
+        if source_price is None:
+            return []
+        clauses.append(f"{price_col} < ?")
+        params.append(source_price)
 
     def ranked_matches(condition, *args, broader=None):
         rows = conn.execute(
@@ -351,10 +393,11 @@ def find_substitutes(
             if validate_candidate(p, filters).status != "PASS":
                 continue
             rating = p.average_rating or 0
+            p_price = p.catalog_price or 0.0
             if goal == "higher_rating":
-                rank = (-rating, -p.rating_number, -overlap, p.price_usd)
+                rank = (-rating, -p.rating_number, -overlap, p_price)
             else:
-                rank = (-overlap, p.price_usd, -rating, -p.rating_number)
+                rank = (-overlap, p_price, -rating, -p.rating_number)
             ranked.append((rank, p.parent_asin, p))
         return [p for _, _, p in sorted(ranked)[:limit]]
 
@@ -376,6 +419,7 @@ def swap_candidates(conn, source, ledger, goal, exclude_asins, rate):
         conn, source.parent_asin, None, ledger=ledger, limit=3, goal=goal,
         exclude_asins=exclude_asins, usd_to_cny=rate,
     )
+    sym = "¥" if source.currency == "CNY" else "$"
     kept = ["同类目 · " + source.categories[-1] if source.categories else "标题核心词匹配"]
     if products and source.categories and (
         not products[0].categories or products[0].categories[-1].casefold() != source.categories[-1].casefold()
@@ -386,9 +430,9 @@ def swap_candidates(conn, source, ledger, goal, exclude_asins, rate):
     if ledger.excluded_terms:
         kept.append("避开 " + "、".join(ledger.excluded_terms))
     if ledger.max_price_usd is not None:
-        kept.append(f"不超过 ${ledger.max_price_usd:g}")
+        kept.append(f"不超过 {sym}{ledger.max_price_usd:g}")
     if ledger.min_price_usd is not None:
-        kept.append(f"至少 ${ledger.min_price_usd:g}")
+        kept.append(f"至少 {sym}{ledger.min_price_usd:g}")
     if ledger.min_rating is not None:
         kept.append(f"评分 ≥ {ledger.min_rating:g}")
     kept.extend(ledger.hard_constraints.values())
@@ -396,7 +440,7 @@ def swap_candidates(conn, source, ledger, goal, exclude_asins, rate):
     def delta(new, old):
         return round(new - old, 2) if new is not None and old is not None else None
 
-    return [dict(**p.model_dump(), price_delta_usd=delta(p.price_usd, source.price_usd),
+    return [dict(**p.model_dump(), price_delta_usd=delta(p.catalog_price, source.catalog_price),
                  rating_delta=delta(p.average_rating, source.average_rating),
                  preserved_constraints=kept) for p in products]
 

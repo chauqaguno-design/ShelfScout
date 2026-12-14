@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent import ShoppingLeadAgent
-from app.dense import DenseCatalogIndex, OnnxCrossEncoder, OnnxEmbedder
+from app.dense import DenseCatalogIndex, OnnxCrossEncoder, build_embedder
 from app.cache import CacheStore, InMemoryCache, RedisCache, build_cache, invalidate_sessions
 from app.checkout import (
     SimulatedPostCommitTimeout, confirm_order, ensure_skus_for_product, list_active_coupons,
@@ -24,7 +24,7 @@ from app.checkout import (
 )
 from app.config import settings
 from app import db, memory
-from app.db import connect_db, get_product, init_db, load_state
+from app.db import connect_db, detect_catalog_locale, get_product, init_db, load_state
 from app.preferences import active_preferences, mark_cleared
 from app.llm import DeepSeekClient
 from app.schemas import ProductRecord, QuoteSnapshot, SkuInfo
@@ -192,12 +192,19 @@ def create_app(
         active_translator = DeepSeekClient
     with closing(connect_db(path)) as conn:
         init_db(conn)
-        seed_default_coupons(conn)
+        locale = detect_catalog_locale(conn)
+        seed_default_coupons(conn, locale=locale)
         if retriever is None and settings.enable_dense_retrieval:
-            retriever = DenseCatalogIndex(settings.dense_index_dir,
-                                          OnnxEmbedder(settings.embedding_model_dir)).load(conn)
+            embedder = build_embedder(settings.embedding_model_dir, locale=locale)
+            retriever = DenseCatalogIndex(settings.dense_index_dir, embedder).load(conn)
         if reranker is None and settings.enable_reranker:
             reranker = OnnxCrossEncoder(settings.reranker_model_dir)
+    currency = "CNY" if locale == "zh" else "USD"
+    embed_name = (
+        retriever.embedder.metadata().get("model_name")
+        if retriever and getattr(retriever, "degraded_reason", "x") is None and hasattr(retriever, "embedder")
+        else None
+    )
     if cache is None:
         try:
             cache = build_cache(settings.redis_url)
@@ -225,11 +232,14 @@ def create_app(
     @api.get("/api/health")
     def health():
         with closing(connect_db(path)) as conn:
-            sql = "SELECT count(*), count(price_usd) FROM products"
+            price_col = "price_cny" if locale == "zh" else "price_usd"
+            sql = f"SELECT count(*), count({price_col}) FROM products"
             total, priced = conn.execute(sql).fetchone()
         return {
             "status": "ok", "total_products": total, "priced_products": priced,
-            "model": settings.deepseek_model, "cache_backend": cache_backend, "usd_to_cny": rate,
+            "model": settings.deepseek_model, "cache_backend": cache_backend,
+            "usd_to_cny": rate, "catalog_locale": locale, "currency": currency,
+            "embedding_model": embed_name,
         }
 
     @api.post("/api/chat/stream")
@@ -353,8 +363,8 @@ def create_app(
             elif req.mode == "restock":
                 prod = get_product(conn, before.parent_asin, rate)
                 changes["new_stock"] = 5
-                if prod and prod.price_usd is not None:
-                    changes["new_price_cents"] = round(prod.price_usd * 100)
+                if prod and prod.catalog_price is not None:
+                    changes["new_price_cents"] = round(prod.catalog_price * 100)
             try:
                 after = simulate_sku_drift(conn, req.sku_id, **changes)
             except (ValueError, OverflowError) as exc:
@@ -389,7 +399,7 @@ def create_app(
     @api.put("/api/memories/{key}")
     def put_memory(key: str, req: MemoryUpsertRequest):
         try:
-            key, value = memory.validate_and_normalize_memory(key, req.value)
+            key, value = memory.validate_and_normalize_memory(key, req.value, locale=locale)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         with closing(connect_db(path)) as conn:
@@ -428,7 +438,9 @@ def create_app(
             before = ledger.model_dump()
             if state.shopping_for == "self":
                 defaults = {m.key: m.value for m in db.list_user_memories(conn)}
-                if req.clear_max_price and "typical_max_budget_usd" in defaults:
+                if req.clear_max_price and (
+                    "typical_max_budget_usd" in defaults or "typical_max_budget_cny" in defaults
+                ):
                     mark_cleared(ledger, "max_price_usd", True)
                 if req.remove_excluded and req.remove_excluded == defaults.get("excluded_material"):
                     mark_cleared(ledger, "excluded_material", True)
@@ -573,7 +585,7 @@ def create_app(
                 raise HTTPException(404, "Product not found")
             if translate:
                 ensure_titles_zh(conn, [product], active_translator)
-            skus = [] if product.price_usd is None else ensure_skus_for_product(
+            skus = [] if product.catalog_price is None else ensure_skus_for_product(
                 conn, parent_asin, category_aware=category_skus
             )
             return {

@@ -52,7 +52,8 @@ def _translate(llm_factory, batch, cached):
 def ensure_titles_zh(
     conn, products: list[ProductRecord], llm_factory: Callable[[], Any] | None
 ) -> dict[str, str]:
-    records = {p.parent_asin: p for p in products}
+    # Native Chinese catalog records already have Chinese titles; skip translation.
+    records = {p.parent_asin: p for p in products if p.currency != "CNY"}
     if not records:
         return {}
     titles, summaries = {}, {}

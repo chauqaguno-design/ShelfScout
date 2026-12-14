@@ -1,22 +1,32 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { bundleQuote, couponRule, getProductDetail, cacheRate, clearMemories, deleteMemory, getHealth, getSession, memoryCandidates, newId,
-  memoryHistory, patchPreferences, patchStage, putShortlist, retractMemory, saveMemory, streamChat, triggerDrift, usd } from './api'
+import { bundleQuote, couponRule, getProductDetail, cacheRate, clearMemories, deleteMemory, getHealth, getSession, memoryCandidates, money, newId,
+  memoryHistory, patchPreferences, patchStage, putShortlist, retractMemory, saveMemory, streamChat, triggerDrift } from './api'
 import type { Replacement, Tab, DriftMode, DriftResult, Health, MemoryFact, MemoryRevision, Message, PreferencePatchRequest,
   ProductRecord, QuoteCardData, Session, SkuInfo, SkuQuantity, Trace } from './types'
 import ProductDrawer from './components/ProductDrawer.vue'
 import ShoppingStage from './components/ShoppingStage.vue'
 import TraceDrawer from './components/TraceDrawer.vue'
 
-const starters = [
+const isZh = computed(() => health.value?.catalog_locale === 'zh' || health.value?.currency === 'CNY')
+const cur = computed<'USD' | 'CNY'>(() => isZh.value ? 'CNY' : 'USD')
+const sym = computed(() => isZh.value ? '¥' : '$')
+const fmt = (cents: number) => money(cents, cur.value)
+const starters = computed(() => isZh.value ? [
+  ['sparkles', '帮我配一套家用厨房升级组合（不锈钢菜刀 + 保温杯），总预算 350 元，凑满 ¥300 减 ¥40'],
+  ['search', '上班族久坐眼睛干涩，找一款 200 元以内便携式热敷眼部按摩仪'],
+  ['bookmark', '记住我平时预算 300 元以内，避开真皮'],
+  ['bag', '这次帮朋友买一款 200 元以内的不锈钢家用菜刀'],
+] : [
   ['sparkles', '帮我配一套徒步装备（靴子 + 背包 + 帽子），总预算 100 美元（凑满 $80 减 $15）'],
   ['search', '找一双 45 美元以内的防水徒步靴，不要真皮'],
   ['bookmark', '记住我平时穿 M 码、预算 50 美元以内、避开真皮'],
   ['bag', '这次帮朋友买双真皮徒步靴，预算 60 美元以内'],
-]
-const drills: Record<DriftMode, string> = {
-  price_up: '模拟涨价 +$5', stockout: '模拟售罄', version_bump: '模拟改版本', restock: '恢复库存原价',
-}
+])
+const drills = computed<Record<DriftMode, string>>(() => ({
+  price_up: isZh.value ? '模拟涨价 +¥20' : '模拟涨价 +$5',
+  stockout: '模拟售罄', version_bump: '模拟改版本', restock: '恢复库存原价',
+}))
 const storageKey = 'shelfscout_session_id'
 let sessionId = localStorage.getItem(storageKey) || newId(), turnGeneration = 0
 const activeController = shallowRef<AbortController>()
@@ -72,24 +82,26 @@ function replace(change: Replacement) {
 const asin = ref<string | null>(null), edited = ref(false), memories = ref<MemoryFact[]>([])
 const labels: Record<string, string> = {
   usual_size: '服装尺码', usual_shoe_size: '常用鞋码', preferred_color: '偏好颜色',
-  excluded_material: '避开材质', typical_max_budget_usd: '常用预算', preferred_brand: '偏好品牌',
+  excluded_material: '避开材质/成分', typical_max_budget_usd: '常用预算',
+  typical_max_budget_cny: '常用预算', preferred_brand: '偏好品牌',
 }
-const describe = (m: MemoryFact) => (labels[m.key] || m.key) + ' · ' + (m.key === 'typical_max_budget_usd' ? '$' : '') + m.value
+const describe = (m: MemoryFact) => (labels[m.key] || m.key) + ' · '
+  + (m.key === 'typical_max_budget_usd' ? '$' : m.key === 'typical_max_budget_cny' ? '¥' : '') + m.value
 const prefs = computed(() => session.value?.preferences)
 const tags = computed(() => {
   const p = prefs.value
   const chips: [string, PreferencePatchRequest][] = []
   if (!p) return chips
   if (p.category) chips.push([p.category, { clear_category: true }])
-  if (p.min_price_usd != null) chips.push(['最低 $' + p.min_price_usd, { clear_min_price: true }])
-  if (p.max_price_usd != null) chips.push(['预算 ≤ $' + p.max_price_usd, { clear_max_price: true }])
+  if (p.min_price_usd != null) chips.push(['最低 ' + sym.value + p.min_price_usd, { clear_min_price: true }])
+  if (p.max_price_usd != null) chips.push(['预算 ≤ ' + sym.value + p.max_price_usd, { clear_max_price: true }])
   if (p.min_rating != null) chips.push(['评分 ≥ ' + p.min_rating, { clear_min_rating: true }])
   for (const [k, v] of Object.entries(p.hard_constraints)) chips.push([k + ' · ' + v, { remove_hard_key: k }])
   for (const v of p.soft_preferences) chips.push([v, { remove_soft: v }])
   for (const v of p.excluded_terms) chips.push(['排除 · ' + v, { remove_excluded: v }])
   return chips
 })
-const eligible = computed(() => memoryCandidates(prefs.value))
+const eligible = computed(() => memoryCandidates(prefs.value, cur.value))
 const revisions = ref<MemoryRevision[]>([]), historyOpen = ref(false)
 const loadHistory = async () => {
   if (historyOpen.value) revisions.value = (await memoryHistory()).items
@@ -265,7 +277,8 @@ async function closeQuote(committed: boolean) {
 async function drill(mode: DriftMode) {
   const sku_id = pending.value ? drillSku.value : diff.value?.sku_id
   if (busy.value || !sku_id || (!pending.value && mode !== 'restock')) return
-  await run(async () => { diff.value = await triggerDrift({ sku_id, mode }) })
+  const delta = mode === 'price_up' && isZh.value ? 2000 : 500
+  await run(async () => { diff.value = await triggerDrift({ sku_id, mode, price_delta_cents: delta }) })
 }
 </script>
 
@@ -281,7 +294,7 @@ async function drill(mode: DriftMode) {
       <button class="primary" :disabled="loading || submitting" @click="hydrate(true)"><Icon name="plus"/>新会话</button>
     </div>
     <div v-if="engineering" class="wrap row engineering">
-      <span v-if="health" class="health tag"><i/>{{ health.total_products.toLocaleString('en-US') }} 商品 · {{ health.model }} · {{ health.cache_backend === 'redis' ? 'Redis' : 'Memory' }}</span>
+      <span v-if="health" class="health tag"><i/>{{ health.total_products.toLocaleString('en-US') }} {{ isZh ? '中文商品' : '商品' }} · {{ health.model }}<template v-if="health.embedding_model"> · {{ health.embedding_model }}</template> · {{ health.cache_backend === 'redis' ? 'Redis' : 'Memory' }}</span>
       <button class="trace-toggle" :aria-expanded="drawer" aria-controls="trace" @click="drawer = !drawer">
         <Icon name="trace-icon"/>调用追踪<span v-if="trace" class="tag">Prefix Cache {{ cacheRate(trace.usage) }}</span><Icon name="down"/>
       </button>
@@ -343,17 +356,17 @@ async function drill(mode: DriftMode) {
               <div>{{ item.title_zh || item.title }}
                 <small>{{ item.color }} · {{ item.size }} × {{ item.quantity }}</small>
               </div>
-              <b>{{ usd(item.line_subtotal_cents) }}</b>
+              <b>{{ fmt(item.line_subtotal_cents) }}</b>
             </div>
-            <div class="row spread">{{ couponRule(order.coupon_title, order.coupon_code) }}
-              <span v-if="order.discount_cents">− {{ usd(order.discount_cents) }}</span>
+            <div class="row spread">{{ couponRule(order.coupon_title, order.coupon_code, cur) }}
+              <span v-if="order.discount_cents">− {{ fmt(order.discount_cents) }}</span>
             </div>
-            <div class="row spread">实付总额<b class="price">{{ usd(order.final_price_cents) }}</b></div>
+            <div class="row spread">实付总额<b class="price">{{ fmt(order.final_price_cents) }}</b></div>
           </div>
         </section>
     </section>
   </dialog>
-  <ProductDrawer :asin="asin" :rate="health?.usd_to_cny" :busy="busy" :action-error="error"
+  <ProductDrawer :asin="asin" :rate="isZh ? undefined : health?.usd_to_cny" :currency="cur" :busy="busy" :action-error="error"
     :listed="!!asin && listed.includes(asin)" :full="listed.length >= 8"
     @close="asin = null" @select-sku="selectSku" @add="toggleList"/>
   <main class="wrap">
@@ -376,7 +389,7 @@ async function drill(mode: DriftMode) {
           </div>
           <div v-if="diff" class="notice warning" role="status">
             {{ diff.sku_id }} · {{ drills[diff.mode] }}
-            <div>价格 {{ usd(diff.before.price_cents) }} → {{ usd(diff.after.price_cents) }}</div>
+            <div>价格 {{ fmt(diff.before.price_cents) }} → {{ fmt(diff.after.price_cents) }}</div>
             库存 {{ diff.before.stock }} → {{ diff.after.stock }} · 版本 v{{ diff.before.version }} → v{{ diff.after.version }}
           </div>
         </section>
@@ -413,7 +426,7 @@ async function drill(mode: DriftMode) {
           <span v-if="status" class="tag status" role="status">{{ status }}</span>
         </div>
         <button v-if="pending" class="pending" @click="setTab('shortlist')">
-          <Icon name="receipt"/>有一份待确认报价 · {{ usd(pending.quote.final_price_cents) }}<Icon name="arrow"/>
+          <Icon name="receipt"/>有一份待确认报价 · {{ fmt(pending.quote.final_price_cents) }}<Icon name="arrow"/>
         </button>
         <form @submit.prevent="send(draft)">
           <textarea v-model="draft" rows="2" maxlength="2000" aria-label="购物需求" placeholder="输入购物需求，或继续追问…"
@@ -424,7 +437,7 @@ async function drill(mode: DriftMode) {
         </form>
       </section>
       <ShoppingStage v-if="session" :key="session.session_id" :session="session" :card="card" :diff="diff"
-        :rate="health?.usd_to_cny" :engineering="engineering" :busy="busy"
+        :rate="isZh ? undefined : health?.usd_to_cny" :currency="cur" :engineering="engineering" :busy="busy"
         @inspect="asin = $event" @list="toggleList" @replace="replace" @tab="setTab"
         @submitting="submitting = $event" @closed="closeQuote" @send="send" @generate="generate" @substitute="substitute"/>
       <section v-else class="panel empty">{{ loading ? '正在恢复会话…' : '暂时无法读取会话' }}</section>

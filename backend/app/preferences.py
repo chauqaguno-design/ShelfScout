@@ -3,15 +3,32 @@
 import re
 from dataclasses import dataclass, field
 
-from app.constraints import canonical_term, category_words, normalize
-from app.db import list_user_memories
+from app.constraints import canonical_term, category_words, has_cjk, normalize
+from app.db import detect_catalog_locale, list_user_memories
 from app.memory import _COLORS, _MATERIALS, explicit_exclusions, strip_invisible
 from app.schemas import PreferenceLedger, SearchFilters
 
 LIMITS = ("max_price_usd", "min_price_usd", "min_rating")
 _BUDGET = "typical_max_budget_usd"
+_BUDGET_ZH = "typical_max_budget_cny"
 _MATERIAL = "excluded_material"
-_SKU_ONLY_KEYS = {"size", "shoe_size", "usual_size", "usual_shoe_size"}
+_SKU_ONLY_KEYS = {
+    "size", "shoe_size", "usual_size", "usual_shoe_size",
+    "尺码", "鞋码", "码数", "规格", "型号", "衣码", "尺码大小",
+}
+_HARD_KEY_ALIASES = {
+    "材质": "material",
+    "刀身材质": "material",
+    "面料": "material",
+    "锅体材质": "material",
+    "杯身材质": "material",
+    "主体材质": "material",
+    "质地": "material",
+    "颜色": "color",
+    "色彩": "color",
+    "色系": "color",
+    "品牌": "brand",
+}
 
 
 @dataclass
@@ -19,21 +36,28 @@ class TurnConstraints:
     shopping_for: str = "self"
     memories: dict[str, str] = field(default_factory=dict)
     searches: dict = field(default_factory=dict)
+    locale: str = "en"
+    user_message: str = ""
+
+    @property
+    def budget_key(self) -> str:
+        return _BUDGET_ZH if self.locale == "zh" else _BUDGET
 
     def resolve(self, ledger):
         result = ledger.model_copy(deep=True)
         applied, overridden = {}, []
+        bkey = self.budget_key
         if self.shopping_for == "self":
-            if value := self.memories.get(_BUDGET):
+            if value := self.memories.get(bkey):
                 if (
                     result.max_price_usd is not None
                     or result.bundle_budget_usd is not None
                     or "max_price_usd" in result.cleared_fields
                 ):
-                    overridden.append(_BUDGET)
+                    overridden.append(bkey)
                 else:
                     result.max_price_usd = float(value)
-                    applied[_BUDGET] = result.max_price_usd
+                    applied[bkey] = result.max_price_usd
             if value := self.memories.get(_MATERIAL):
                 if _MATERIAL in result.cleared_fields or any(
                     canonical_term(v) == canonical_term(value)
@@ -47,11 +71,12 @@ class TurnConstraints:
         return result, applied, overridden
 
 
-def active_preferences(conn, state):
+def active_preferences(conn, state, *, locale: str | None = None):
     if state.shopping_for == "third_party":
         return state.third_party_ledger
+    loc = locale or detect_catalog_locale(conn)
     defaults = {m.key: m.value for m in list_user_memories(conn)}
-    return TurnConstraints(memories=defaults).resolve(state.ledger)[0]
+    return TurnConstraints(memories=defaults, locale=loc).resolve(state.ledger)[0]
 
 
 def mark_cleared(ledger, key, cleared):
@@ -70,6 +95,12 @@ def weakened(before, after):
         old, new = getattr(before, key), getattr(after, key)
         if _looser(key, old, new):
             return key
+    if before.bundle_budget_usd is not None:
+        if after.bundle_budget_usd is not None:
+            if after.bundle_budget_usd > before.bundle_budget_usd:
+                return "bundle_budget_usd"
+        elif after.max_price_usd is None or after.max_price_usd > before.bundle_budget_usd:
+            return "bundle_budget_usd"
     for key, value in before.hard_constraints.items():
         if canonical_term(after.hard_constraints.get(key, "")) != canonical_term(value):
             return key
@@ -83,12 +114,16 @@ def weakened(before, after):
 
 def item_preferences(ledger, request):
     """Scope a bundle's per-item requirements to the corresponding catalog search."""
+    qtext = normalize((request.category or "") + " " + (request.query or ""))
     words = category_words(request.category or request.query)
     for part in ledger.bundle_parts:
-        part_words = category_words(part.category or "")
-        head = part.category.split()[-1] if part.category else ""
+        pcat = normalize(part.category or "")
+        part_words = category_words(pcat)
+        head = pcat.split()[-1] if pcat else ""
+        zh_hit = bool(pcat and has_cjk(pcat) and pcat in qtext)
         if (
-            (part_words and part_words <= words)
+            zh_hit
+            or (part_words and part_words <= words)
             or (head and head in words)
             or (head == "hat" and "cap" in words)
             or (head == "backpack" and "bag" in words)
@@ -109,10 +144,12 @@ def filters_for(ledger, requested=None):
     filters.query = " ".join([filters.query, *ledger.soft_preferences]).strip()
     filters.must_exclude = list(dict.fromkeys(ledger.excluded_terms + filters.must_exclude))
     for key, value in ledger.hard_constraints.items():
-        if key.casefold() in _SKU_ONLY_KEYS:
+        norm_key = key.strip().casefold()
+        if norm_key in _SKU_ONLY_KEYS:
             continue
-        if key in ("brand", "color", "material"):
-            setattr(filters, key, value)
+        mapped = _HARD_KEY_ALIASES.get(key.strip(), norm_key)
+        if mapped in ("brand", "color", "material"):
+            setattr(filters, mapped, value)
         else:
             filters.must_include.append(value)
     filters.must_include = list(dict.fromkeys(filters.must_include))
@@ -199,8 +236,52 @@ def _attributes(text):
     return result
 
 
-def sync_user(ledger: PreferenceLedger, message: str, defaults: dict, *, memory_only=False):
-    """Only user text may release existing limits. Model deltas are checked afterwards."""
+def verify_relaxation_quote(
+    quote: str | None,
+    user_message: str,
+    *,
+    conflict: str | None = None,
+    new_budget: float | None = None,
+) -> bool:
+    """Verify verbatim user authorization quote without NL keyword/category dictionaries."""
+    if not quote or not user_message:
+        return False
+    norm = lambda s: re.sub(r"[\s，,。；;！!？?、·\"'“”‘’()（）]+", "", strip_invisible(s).casefold())  # noqa: E731
+    nq, nm = norm(quote), norm(user_message)
+    if len(nq) < 3 or nq not in nm:
+        return False
+    idx = nm.find(nq)
+    if re.search(r"(?:不要|别|先别|不必|不用|并非|不是)$", nm[:idx]):
+        return False
+    # Reject hypothetical or refusal statements ("先别替我改条件", "如果放宽", "可以吗？").
+    if re.search(r"如果|假如|要是|先别(?:替我)?改|不要(?:擅自)?改|别(?:擅自)?改|不要放宽|别放宽|先不改|不要取消", nm):
+        return False
+    if re.search(r"可以吗|行不行|[?？]$", nq):
+        return False
+    if conflict in ("max_price_usd", "bundle_budget_usd"):
+        open_budget = bool(re.search(r"不限|随便|放开|无所谓|取消|忘掉|不设|不要.*预算", nq))
+        if new_budget is None:
+            return open_budget
+        num_tokens = {f"{new_budget:g}"}
+        if float(new_budget).is_integer():
+            num_tokens.add(str(int(new_budget)))
+        if not open_budget and not any(tok in nq for tok in num_tokens):
+            return False
+    return True
+
+
+def sync_user(
+    ledger: PreferenceLedger,
+    message: str,
+    defaults: dict,
+    *,
+    memory_only=False,
+    locale: str = "en",
+):
+    """Only user text may release existing limits (EN legacy path).
+    M9.5 ZH path delegates NL understanding to LLM Tool Calling + verify_relaxation_quote()."""
+    if locale == "zh":
+        return
     if memory_only and not re.search("挑|找|买|看看|这次|本次", message):
         return
     text = re.sub(r"\s+", "", strip_invisible(message).lower())

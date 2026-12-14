@@ -170,6 +170,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             parent_asin TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             price_usd REAL,
+            price_cny REAL,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            image_url TEXT NOT NULL DEFAULT '',
             store TEXT NOT NULL DEFAULT '',
             categories_json TEXT NOT NULL DEFAULT '[]',
             features_json TEXT NOT NULL DEFAULT '[]',
@@ -297,9 +300,39 @@ def init_db(conn: sqlite3.Connection) -> None:
         for column in ("recent_asins_json", "stage_json", "scope_json", "third_party_recent_json"):
             if column not in columns:
                 conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
+        prod_cols = {r[1] for r in conn.execute("PRAGMA table_info(products)")}
+        if "price_cny" not in prod_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN price_cny REAL")
+        if "currency" not in prod_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD'")
+        if "image_url" not in prod_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN image_url TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_products_price_cny ON products(price_cny)")
         if "summary_zh" not in {r[1] for r in conn.execute("PRAGMA table_info(title_translations)")}:
             conn.execute("ALTER TABLE title_translations ADD COLUMN summary_zh TEXT")
     _init_checkout(conn)
+
+
+def detect_catalog_locale(conn: sqlite3.Connection) -> str:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(products)")}
+    if "currency" in cols:
+        row = conn.execute("SELECT 1 FROM products WHERE currency='CNY' LIMIT 1").fetchone()
+        if row:
+            return "zh"
+    return "en"
+
+
+def tokenize_zh(text: str) -> str:
+    """Segment Chinese text with jieba for SQLite FTS5 indexing/querying."""
+    if not text or not any(ord(ch) > 127 for ch in text):
+        return text
+    try:
+        import jieba
+
+        tokens = [tok.strip() for tok in jieba.cut_for_search(text) if tok.strip()]
+        return " ".join(tokens)
+    except Exception:
+        return text
 
 
 def list_user_memories(conn) -> list[MemoryFact]:
@@ -377,13 +410,15 @@ def record_episode(conn, session_id, event_type, asin, *, category="", reason=""
         if product.categories:
             category = product.categories[-1]
         if price is None:
-            price = product.price_usd
+            price = product.catalog_price
     conn.execute(
         """INSERT INTO episodic_events(event_type,session_id,parent_asin,title,category,
            brand,price_usd,reason,tags_json) VALUES (?,?,?,?,?,?,?,?,?)""",
         (event_type, session_id, asin, clean_quote(product.title) if product else "",
          clean_quote(category or "", 80),
-         clean_quote(str(product.details.get("Brand") or product.store), 80) if product else "",
+         clean_quote(
+             str(product.details.get("Brand") or product.details.get("品牌") or product.store), 80
+         ) if product else "",
          price, clean_quote(reason), json.dumps(product.categories[-3:] if product else [], ensure_ascii=False)),
     )
 
@@ -577,15 +612,26 @@ def _flush_batches(
 
 
 def row_to_product(row: sqlite3.Row, usd_to_cny: float = 7.25) -> ProductRecord:
+    keys = row.keys()
+    currency = row["currency"] if "currency" in keys and row["currency"] else "USD"
+    image_url = row["image_url"] if "image_url" in keys and row["image_url"] else ""
     price_usd = row["price_usd"]
-    title_zh = row["title_zh"] if "title_zh" in row.keys() else None
+    raw_cny = row["price_cny"] if "price_cny" in keys else None
+    if currency == "CNY":
+        price_cny = raw_cny if raw_cny is not None else price_usd
+        price_usd = None
+    else:
+        price_cny = round(price_usd * usd_to_cny, 2) if price_usd is not None else None
+    title_zh = row["title_zh"] if "title_zh" in keys else None
     return ProductRecord(
         parent_asin=row["parent_asin"],
         title=row["title"],
         title_zh=title_zh,
-        summary_zh=(row["summary_zh"] or None) if "summary_zh" in row.keys() else None,
+        summary_zh=(row["summary_zh"] or None) if "summary_zh" in keys else None,
+        currency=currency,
         price_usd=price_usd,
-        price_cny=round(price_usd * usd_to_cny, 2) if price_usd is not None else None,
+        price_cny=price_cny,
+        image_url=image_url,
         store=row["store"],
         categories=json.loads(row["categories_json"]),
         features=json.loads(row["features_json"]),

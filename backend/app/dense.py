@@ -14,18 +14,25 @@ def digest(path):
 
 def catalog(conn, documents=False):
     """Bind the exact ASIN order and source fields to a consistent SQLite snapshot."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(products)")}
+    is_zh = (
+        "currency" in cols
+        and conn.execute("SELECT 1 FROM products WHERE currency='CNY' LIMIT 1").fetchone() is not None
+    )
+    price_col = "price_cny" if is_zh else "price_usd"
     sha = hashlib.sha256()
     ids, docs = [], []
     for row in conn.execute(
-        """SELECT parent_asin,title,categories_json,store,features_json,details_json,
-                  price_usd,average_rating FROM products ORDER BY parent_asin"""
+        f"""SELECT parent_asin,title,categories_json,store,features_json,details_json,
+                   {price_col},average_rating FROM products ORDER BY parent_asin"""
     ):
         asin, title, categories, store, features, details, *_ = row
         sha.update(json.dumps(list(row), ensure_ascii=False).encode())
         ids.append(asin)
         if documents:
+            doc_fn = product_doc_zh if is_zh else product_doc
             docs.append(
-                product_doc(
+                doc_fn(
                     title, json.loads(categories), store, json.loads(features), json.loads(details)
                 )
             )
@@ -37,6 +44,21 @@ def product_doc(title, categories, store, features, details):
     parts = [title[:170], " > ".join(categories[-3:]), store or attrs.get("brand")]
     parts.extend(attrs.get(k) for k in ("material", "color", "style", "department"))
     parts.extend(str(f)[:64] for f in features[:2])
+    return " | ".join(dict.fromkeys(p for p in parts if p))
+
+
+def product_doc_zh(title, categories, store, features, details):
+    parts = [title[:120], " > ".join(categories[-3:])]
+    brand = details.get("品牌") or details.get("Brand") or ""
+    if brand:
+        parts.append(str(brand)[:32])
+    elif store:
+        parts.append(store[:32])
+    for key in ("材质", "刀身材质", "面料", "颜色", "风格", "适用人群", "适用场景", "功能", "功效", "款式"):
+        if details.get(key):
+            parts.append(f"{key}:{str(details[key])[:24]}")
+    for feat in features[:3]:
+        parts.append(str(feat)[:40])
     return " | ".join(dict.fromkeys(p for p in parts if p))
 
 
@@ -99,6 +121,64 @@ class OnnxEmbedder(_Onnx):
         return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
 
 
+class OnnxBgeM3Embedder(_Onnx):
+    def __init__(self, directory: Path, threads=4):
+        super().__init__(directory, threads)
+        quantized = self.directory / "model_quantized.onnx"
+        self.model = quantized if quantized.is_file() else self.directory / "model.onnx"
+
+    def load(self):
+        if self.session is None:
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = self.threads
+            options.add_session_config_entry("session.intra_op_allow_spinning", "0")
+            tok = Tokenizer.from_file(str(self.tokenizer))
+            tok.enable_truncation(max_length=128)
+            tok.enable_padding(pad_id=1, pad_token="<pad>")
+            self.tok = tok
+            self.session = ort.InferenceSession(
+                str(self.model), options, providers=["CPUExecutionProvider"]
+            )
+            outputs = [o.name for o in self.session.get_outputs()]
+            self._output_name = "dense_vecs" if "dense_vecs" in outputs else outputs[0]
+        return self
+
+    def metadata(self):
+        return dict(
+            model_name="BAAI/bge-m3-onnx-int8",
+            model_sha256_prefix=digest(self.model),
+            tokenizer_sha256_prefix=digest(self.tokenizer),
+            dim=1024,
+            pooling="cls",
+            normalized=True,
+            template_version="zh-v1",
+        )
+
+    def encode(self, texts):
+        self.load()
+        tokens = self.tok.encode_batch(texts)
+        feed = {
+            "input_ids": np.asarray([t.ids for t in tokens], dtype=np.int64),
+            "attention_mask": np.asarray([t.attention_mask for t in tokens], dtype=np.int64),
+        }
+        inputs = {i.name: feed[i.name] for i in self.session.get_inputs()}
+        out = self.session.run([self._output_name], inputs)[0].astype(np.float32)
+        if out.ndim == 3:
+            out = out[:, 0, :]
+        norms = np.linalg.norm(out, axis=1, keepdims=True)
+        return out / np.maximum(norms, 1e-12)
+
+
+def build_embedder(directory: Path, *, locale: str = "en", threads: int = 4):
+    path = Path(directory)
+    if locale == "zh" or "bge-m3" in path.name.lower() or (path / "model_quantized.onnx").is_file():
+        return OnnxBgeM3Embedder(path, threads)
+    return OnnxEmbedder(path, threads)
+
+
 class OnnxCrossEncoder(_Onnx):
     def __init__(self, directory, threads=4):
         super().__init__(directory, threads)
@@ -132,11 +212,12 @@ class DenseCatalogIndex:
                 raise ValueError("catalog_fingerprint or ASIN order mismatch")
             if digest(source) != manifest.get("embeddings_sha256_prefix"):
                 raise ValueError("embedding checksum mismatch")
-            if any(manifest[k] != v for k, v in self.embedder.metadata().items()):
+            expected_meta = self.embedder.metadata()
+            if any(manifest[k] != v for k, v in expected_meta.items()):
                 raise ValueError("model or template mismatch")
             matrix = np.load(source, allow_pickle=False)
             if (
-                matrix.shape != (len(ids), 384)
+                matrix.shape != (len(ids), expected_meta["dim"])
                 or str(matrix.dtype) != manifest["dtype"]
                 or matrix.dtype not in (np.float16, np.float32)
                 or not np.isfinite(matrix).all()

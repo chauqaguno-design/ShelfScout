@@ -6,6 +6,7 @@ from unicodedata import category
 
 MEMORY_KEYS = ("usual_size", "usual_shoe_size", "preferred_color", "excluded_material",
                "typical_max_budget_usd", "preferred_brand")
+MEMORY_KEYS_ZH = (*MEMORY_KEYS, "typical_max_budget_cny")
 _COLORS = dict(黑色="black", 白色="white", 蓝色="blue", 灰色="grey", 棕色="brown",
                红色="red", 绿色="green", 粉色="pink", 卡其色="khaki", gray="grey")
 _MATERIALS = dict(帆布="canvas", 真皮="leather", 皮革="leather", 牛皮="leather", 羊毛="wool", 麂皮="suede",
@@ -34,15 +35,17 @@ def clean_quote(text: str, limit=160) -> str:
     return "" if _UNTRUSTED_INJECTION_RE.search(text) else text[:limit]
 
 
-def validate_and_normalize_memory(key: str, value: str) -> tuple[str, str]:
-    if key not in MEMORY_KEYS:
+def validate_and_normalize_memory(key: str, value: str, *, locale: str = "en") -> tuple[str, str]:
+    valid_keys = MEMORY_KEYS_ZH if locale == "zh" else MEMORY_KEYS
+    if key not in valid_keys:
         raise ValueError("不支持的长期偏好类型")
     v = strip_invisible(value).strip()
     if not 1 <= len(v) <= 40 or _UNTRUSTED_INJECTION_RE.search(v):
         raise ValueError("偏好内容为空、过长或包含可疑指令")
     if key == "usual_size":
         v = v.upper().removesuffix("码").strip()
-        if v not in {"XS", "S", "M", "L", "XL"}:
+        allowed_sizes = {"XS", "S", "M", "L", "XL", "XXL"} if locale == "zh" else {"XS", "S", "M", "L", "XL"}
+        if v not in allowed_sizes:
             raise ValueError("服装尺码仅支持 XS、S、M、L、XL")
     elif key == "usual_shoe_size":
         match = re.fullmatch(r"(EU|US)? *([0-9]{1,2}(?:\.[0-9]+)?)", v.upper())
@@ -54,16 +57,27 @@ def validate_and_normalize_memory(key: str, value: str) -> tuple[str, str]:
         if "." in v:
             v = v.rstrip("0").rstrip(".")
     elif key in ("preferred_color", "excluded_material"):
-        aliases = _COLORS if key == "preferred_color" else _MATERIALS
-        v = aliases.get(v.lower(), v.lower())
-        if not re.fullmatch("[a-z ]{2,24}", v):
-            raise ValueError("颜色或材质请使用常见中文名或 2 到 24 个英文字母")
+        if locale == "zh":
+            v = v.strip()
+            if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 ]{1,16}", v):
+                raise ValueError("颜色、材质或忌口成分仅支持 1 到 16 个中英文字符")
+        else:
+            aliases = _COLORS if key == "preferred_color" else _MATERIALS
+            v = aliases.get(v.lower(), v.lower())
+            if not re.fullmatch("[a-z ]{2,24}", v):
+                raise ValueError("颜色或材质请使用常见中文名或 2 到 24 个英文字母")
     elif key == "typical_max_budget_usd":
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", v) or not 1 <= Decimal(v) <= 5000:
             raise ValueError("美元预算应在 1 到 5000 之间")
         v = format(Decimal(v).normalize(), "f")
-    elif not re.fullmatch(r"[A-Za-z0-9 .&'-]+", v):
-        raise ValueError("品牌仅支持英文字母、数字、空格及 . & ' -")
+    elif key == "typical_max_budget_cny":
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", v) or not 5 <= Decimal(v) <= 50000:
+            raise ValueError("人民币预算应在 5 到 50000 之间")
+        v = format(Decimal(v).normalize(), "f")
+    else:
+        pattern = r"[\u4e00-\u9fffA-Za-z0-9 .&'_-]+" if locale == "zh" else r"[A-Za-z0-9 .&'-]+"
+        if not re.fullmatch(pattern, v):
+            raise ValueError("品牌格式不合法")
     return key, v
 
 
@@ -81,7 +95,10 @@ def is_self_shopping_return(message: str) -> bool:
                           re.sub(r"\s+", "", strip_invisible(message))))
 
 
-def explicit_exclusions(message: str, *, scoped=False) -> list[str]:
+def explicit_exclusions(message: str, *, scoped=False, locale: str = "en") -> list[str]:
+    if locale == "zh":
+        # M9.5: Chinese exclusions are extracted by LLM Tool Calling (update_preferences), not NL regex.
+        return []
     if (not scoped and is_third_party_shopping(message)) or re.search(r"[?？]", message):
         return []
     text = re.sub(r"\s+", "", strip_invisible(message).lower())
@@ -119,8 +136,42 @@ _RETRACT = {
 }
 
 
-def explicit_changes(message: str) -> list[tuple[str, str | None, str]]:
+def _compact_norm(text: str) -> str:
+    return re.sub(r"[\s，,。；;！!？?、·\"'“”‘’()（）\[\]【】]+", "", strip_invisible(text).casefold())
+
+
+def verify_memory_quote(quote: str, user_message: str, *, action: str = "set") -> str | None:
+    """Deterministic quote gate for explicit LLM manage_user_memory tool calls (zero wordlists)."""
+    clean_q = clean_quote(quote or "")
+    clean_msg = clean_quote(user_message or "", len(user_message or ""))
+    nq, nm = _compact_norm(clean_q), _compact_norm(clean_msg)
+    if not clean_q or len(nq) < 2:
+        return "source_quote 不能为空，必须逐字引用本轮用户原话"
+    if nq not in nm:
+        return "source_quote 必须来自本轮用户原话的逐字子串"
+    idx = nm.find(nq)
+    if re.search(r"(?:不要|别|先别|不必|不用|先不|勿)$", nm[:idx]):
+        return "引用内容前存在否定词（不要/别），禁止修改长期记忆"
+    if is_third_party_shopping(clean_msg) and not is_self_shopping_return(clean_msg):
+        return "代购/送礼场景禁止写入或修改本人长期记忆"
+    if re.search(
+        r"(?:不要|别|不用|不必|先不|先不用)\s*(?:帮我)?(?:记|记住|保存|忘|忘掉|删除|取消|撤销)|随便看看|[?？]|如果|假设|假如",
+        clean_msg,
+    ):
+        return "本轮为试探/浏览/明确拒绝语句，禁止修改长期记忆"
+    if action == "set":
+        # Require the quoted clause or message not to be purely one-off ("这次/本次/今天").
+        if re.search(r"^(?:这次|本次|这回|今天|仅限)", clean_q.strip()):
+            return "单次临时需求（这次/本次）不得写入长期记忆"
+    return None
+
+
+def explicit_changes(message: str, *, locale: str = "en") -> list[tuple[str, str | None, str]]:
     """Return key, value (None for retraction) and the user's evidence for that key."""
+    if locale == "zh":
+        # M9.5: Chinese long-term memory writes/retractions are invoked explicitly by the LLM
+        # via manage_user_memory and deterministically gated by verify_memory_quote().
+        return []
     message = clean_quote(message, len(message))
     if (not message or is_third_party_shopping(message)
             or re.search(r"(?:不要|别|不用|不必)\s*(?:帮我)?(?:记|忘|取消|撤销)|如果|假设|[?？]", message)):
@@ -163,8 +214,8 @@ def explicit_changes(message: str) -> list[tuple[str, str | None, str]]:
             for value, quote in choices.items()]
 
 
-def extract_explicit_memories(message: str) -> list[tuple[str, str]]:
-    return [(k, v) for k, v, _ in explicit_changes(message) if v is not None]
+def extract_explicit_memories(message: str, *, locale: str = "en") -> list[tuple[str, str]]:
+    return [(k, v) for k, v, _ in explicit_changes(message, locale=locale) if v is not None]
 
 
 def rejection_reason(message: str) -> str:

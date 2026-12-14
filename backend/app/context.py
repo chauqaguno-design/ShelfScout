@@ -10,7 +10,7 @@ from app.preferences import _TYPES
 from app.schemas import MemoryFact, PreferenceLedger, SessionContext
 from app.tools import sanitize_catalog_lines
 
-_ID = re.compile(r"(?<![A-Za-z0-9_-])[A-Z0-9][A-Z0-9_-]{6,20}(?![A-Za-z0-9_-])")
+_ID = re.compile(r"(?<![A-Za-z0-9_-])(?:[A-Z0-9][A-Z0-9_-]{6,20}|[a-f0-9]{15,20})(?![A-Za-z0-9_-])")
 _FOLDED = "[已应急折叠旧工具结果：原长 "
 EPOCH_COMPACT_TRIGGER_TURNS = 8
 EPOCH_KEEP_RECENT_TURNS = 3
@@ -49,6 +49,9 @@ def recent_episodes(conn, message, category):
     terms.update(t.removesuffix("s") for t in re.findall(r"[a-z0-9_-]{3,}", message.lower()))
     aliases = {**_TYPES, "鞋": "shoe", "包": "bag", "运动鞋": "sneaker", "裤": "pant"}
     terms.update(word for label, word in aliases.items() if label in message)
+    # Also extract Chinese 2-4 char category/product tokens for zh episodic recall.
+    for token in re.findall(r"[\u4e00-\u9fff]{2,4}", message):
+        terms.add(token)
     if not terms:
         return []
     ranked = []
@@ -56,10 +59,12 @@ def recent_episodes(conn, message, category):
                                reason,tags_json FROM episodic_events ORDER BY event_id DESC LIMIT 200"""):
         event = dict(row)
         tags = event.pop("tags_json")
-        words = category_words(" ".join([event["category"], event["title"], event["brand"], tags]))
+        joined = " ".join([event["category"], event["title"], event["brand"], tags])
+        words = category_words(joined)
         if "cap" in words:
             words.add("hat")
         score = len(terms & words)
+        score += sum(1 for t in terms if len(t) >= 2 and any("\u4e00" <= c <= "\u9fff" for c in t) and t in joined)
         if event["parent_asin"] and event["parent_asin"] in message:
             score += 10
         if score:
@@ -76,8 +81,10 @@ def prepare_turn(conn, session_id, message, ledger, recent, rate, third_party, h
         if product := get_product(conn, asin, rate):
             grounded[asin] = product
             titles, _ = sanitize_catalog_lines([product.title], limit=1, max_chars=120)
-            hints.append(dict(parent_asin=asin, title="".join(titles), price_usd=product.price_usd,
-                              price_cny=product.price_cny))
+            hint = dict(parent_asin=asin, title="".join(titles), price_cny=product.price_cny)
+            if product.currency != "CNY":
+                hint["price_usd"] = product.price_usd
+            hints.append(hint)
     pending = conn.execute(
         """SELECT quote_id FROM quote_snapshots WHERE session_id=? AND status='PENDING'
            AND julianday(expires_at)>julianday('now') ORDER BY rowid DESC LIMIT 1""", (session_id,)
@@ -181,6 +188,8 @@ def compact_tool_payload(tool, data):
         if not asin:
             return None
         item = dict(asin=asin, price_usd=row.get("price_usd"))
+        if row.get("price_cny") is not None:
+            item["price_cny"] = row.get("price_cny")
         if tool == "estimate_bundle":
             item["price_cents"] = row.get("price_cents")
         else:

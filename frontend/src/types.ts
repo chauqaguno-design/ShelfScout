@@ -3,8 +3,10 @@ export interface ProductRecord {
   title: string
   title_zh: string | null
   summary_zh: string | null
+  currency?: 'USD' | 'CNY'
   price_usd: number | null
   price_cny: number | null
+  image_url?: string
   store: string
   categories: string[]
   features: string[]
@@ -169,6 +171,7 @@ export interface DriftResult { sku_id: string; mode: DriftMode; before: SkuInfo;
 export interface Health {
   status: 'ok'; total_products: number; priced_products: number
   model: string; cache_backend: 'memory' | 'redis'; usd_to_cny: number
+  catalog_locale?: 'en' | 'zh'; currency?: 'USD' | 'CNY'; embedding_model?: string | null
 }
 export type Tab = 'results' | 'compare' | 'shortlist'
 export type SwapGoal = 'higher_rating' | 'lower_price'

@@ -87,14 +87,24 @@ h2 .tag { margin-left: auto; font-weight: 500 }
 .status::before { animation: pulse 1s ease-in-out infinite alternate }
 @keyframes pulse { to { opacity: .32 } }
 .product, .quote, .report { display: flex; flex-direction: column; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 12px }
-.product { min-width: 0; align-self: start; overflow-wrap: anywhere }
+.product { min-width: 0; align-self: stretch; overflow-wrap: anywhere }
+.product-head { display: flex; gap: 11px; align-items: flex-start }
+.product-title-col { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px }
+.thumb { width: 68px; height: 68px; object-fit: cover; border-radius: 9px; border: 1px solid var(--line); background: var(--bg); flex: none }
+.drawer-img { width: 100%; max-height: 220px; object-fit: contain; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); margin-bottom: 14px }
+.spec-chips { gap: 5px; flex-wrap: nowrap; overflow: hidden }
+.spec-chips .tag { font-size: 11px; padding: 2px 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto }
+.product .actions { margin-top: auto }
 .product small { gap: 4px }
 .product small svg, .evidence p svg { color: var(--amber); width: 14px; fill: #fef3c7 }
 .price { font-size: 18px; color: var(--teal); margin-top: 0 }
 .price small { margin-left: 5px; font-size: 13px }
 .product button:not(.title-link) { padding: 7px 8px; gap: 5px }
 .product button:not(:disabled, .title-link) { color: var(--teal) }
-.title-link { justify-content: start; text-align: left; border: 0; padding: 0; font-size: inherit; font-weight: 600; background: none }
+.title-link {
+  justify-content: start; text-align: left; border: 0; padding: 0; font-size: inherit; font-weight: 600; background: none;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
 .title-link:hover { text-decoration: underline; text-underline-offset: 4px }
 .report, .quote { padding: 18px }
 .report > div { overflow-x: auto; min-width: 0 }

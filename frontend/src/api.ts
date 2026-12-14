@@ -53,16 +53,21 @@ export const confirmCheckout = (req: CheckoutConfirmRequest) =>
   request<ConfirmOrderResult | PostCommitTimeout>('/checkout/confirm', post(req))
 export const triggerDrift = (req: DriftDrillRequest) => request<DriftResult>('/drill/drift', post(req))
 
-export function memoryCandidates(p?: PreferenceLedger) {
+export function memoryCandidates(p?: PreferenceLedger, currency: 'USD' | 'CNY' = 'USD') {
   const facts: Record<string, string> = {}
   if (!p) return facts
-  if (p.max_price_usd != null && p.max_price_usd >= 1 && p.max_price_usd <= 5000) facts.typical_max_budget_usd = String(p.max_price_usd)
+  if (currency === 'CNY') {
+    if (p.max_price_usd != null && p.max_price_usd >= 5 && p.max_price_usd <= 50000)
+      facts.typical_max_budget_cny = String(p.max_price_usd)
+  } else if (p.max_price_usd != null && p.max_price_usd >= 1 && p.max_price_usd <= 5000) {
+    facts.typical_max_budget_usd = String(p.max_price_usd)
+  }
   if (p.hard_constraints.color) facts.preferred_color = p.hard_constraints.color
   const { size, shoe_size, brand } = p.hard_constraints
-  if (/^(XS|S|M|L|XL)$/i.test(size)) facts.usual_size = size
+  if (/^(XS|S|M|L|XL|XXL)$/i.test(size)) facts.usual_size = size
   if (shoe_size) facts.usual_shoe_size = shoe_size
   if (brand) facts.preferred_brand = brand
-  const material = /^(leather|wool|suede|fur|silk|polyester|nylon|cotton|linen|denim|canvas|真皮|皮革|牛皮|羊毛|麂皮|翻毛皮|皮草|毛皮|丝绸|真丝|涤纶|聚酯|尼龙|棉|纯棉)$/i
+  const material = /^(leather|wool|suede|fur|silk|polyester|nylon|cotton|linen|denim|canvas|真皮|皮革|牛皮|羊毛|麂皮|翻毛皮|皮草|毛皮|丝绸|真丝|涤纶|聚酯|聚酯纤维|尼龙|棉|纯棉|塑料|硅胶|蔗糖|香精|人工香精|防腐剂|酒精|羽绒|不锈钢)$/i
   for (const term of p.excluded_terms) if (material.test(term)) facts.excluded_material = term
   return facts
 }
@@ -101,9 +106,14 @@ export async function streamChat(
 }
 
 export const usd = (cents: number) => '$' + (cents / 100).toFixed(2)
-export function couponRule(title: string | null, code: string | null) {
+export const money = (cents: number, currency: 'USD' | 'CNY' = 'USD') =>
+  (currency === 'CNY' ? '¥' : '$') + (cents / 100).toFixed(2)
+export const nativePrice = (p: { currency?: 'USD' | 'CNY'; price_usd: number | null; price_cny: number | null }) =>
+  p.currency === 'CNY' ? p.price_cny : p.price_usd
+export function couponRule(title: string | null, code: string | null, currency: 'USD' | 'CNY' = 'USD') {
   if (!code) return '未使用优惠券'
-  const rule = title?.replace(/^满([\d.]+)减([\d.]+)$/, (_, min, off) => '满 $' + min + ' 减 $' + off)
+  const sym = currency === 'CNY' ? '¥' : '$'
+  const rule = title?.replace(/^满([\d.]+)减([\d.]+)$/, (_, min, off) => '满 ' + sym + min + ' 减 ' + sym + off)
   return rule ? rule + ' · ' + code : code
 }
 export const cacheRate = (u: LLMUsage) =>
