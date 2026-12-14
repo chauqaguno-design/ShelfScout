@@ -218,6 +218,7 @@ export interface Message {
   role: 'user' | 'assistant'
   content: string
   update?: string
+  askAttribute?: string
   skills?: string[]; suggestions?: string[]; saved?: MemoryFact[]
   error?: string; stopped?: boolean
 }

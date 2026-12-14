@@ -32,7 +32,24 @@ let sessionId = localStorage.getItem(storageKey) || newId(), turnGeneration = 0
 const activeController = shallowRef<AbortController>()
 const health = ref<Health>(), session = ref<Session>(), trace = ref<Trace>()
 const messages = ref<Message[]>([]), card = ref<QuoteCardData>(), diff = ref<DriftResult>()
-const draft = ref(''), status = ref(''), error = ref('')
+const draft = ref(''), clarifyDraft = ref(''), status = ref(''), error = ref('')
+const askLabels: Record<string, string> = {
+  max_price_usd: '预算上限', max_price_cny: '预算上限',
+  min_price_usd: '最低价格', min_price_cny: '最低价格',
+  bundle_budget_usd: '组合总预算', bundle_budget_cny: '组合总预算',
+  category: '商品品类', material: '材质要求', color: '颜色偏好',
+  brand: '品牌偏好', min_rating: '评分要求', relaxation: '条件放宽',
+  excluded_terms: '排除条件', excluded_material: '排除材质',
+}
+function askLabel(attr?: string) {
+  return (attr && askLabels[attr]) || attr || '补充偏好'
+}
+function submitClarify() {
+  const text = clarifyDraft.value.trim()
+  if (!text || busy.value) return
+  clarifyDraft.value = ''
+  send(text)
+}
 const loading = ref(true), submitting = ref(false), drawer = ref(false)
 const busy = computed(() => loading.value || submitting.value || !!activeController.value)
 const timeline = ref<HTMLElement>(), menu = ref<HTMLDialogElement>()
@@ -186,6 +203,7 @@ async function send(message: string) {
   activeController.value = controller
   edited.value = false
   if (message === draft.value.trim()) draft.value = ''
+  clarifyDraft.value = ''
   error.value = ''
   status.value = '正在连接...'
   const reply = reactive<Message>({ role: 'assistant', content: '' })
@@ -213,6 +231,7 @@ async function send(message: string) {
       }
       if (type === 'trace') {
         reply.skills = data.loaded_skills
+        reply.askAttribute = data.ask_attribute || undefined
         trace.value = data
         session.value!.preferences = data.preferences
       }
@@ -419,7 +438,21 @@ async function drill(mode: DriftMode) {
             <div v-for="fact in m.saved?.filter(f => memories.some(v => v.key === f.key && v.value === f.value))" :key="fact.key" class="row saved">
               <Icon name="bookmark"/>已记住：{{ describe(fact) }}<button class="link" :disabled="busy" @click="forget(fact.key)">撤销</button>
             </div>
-            <div v-if="i === messages.length - 1 && m.suggestions?.length" class="row suggestions">
+            <section v-if="i === messages.length - 1 && m.askAttribute" class="clarify-card" aria-label="补充确认">
+              <div class="clarify-head"><Icon name="sliders"/><span>待你确认 · {{ askLabel(m.askAttribute) }}</span></div>
+              <div v-if="m.suggestions?.length" class="row clarify-options">
+                <button v-for="tip in m.suggestions" :key="tip" type="button" :disabled="busy" @click="send(tip)">
+                  {{ tip }}<Icon name="arrow"/>
+                </button>
+              </div>
+              <div class="clarify-custom">
+                <input v-model="clarifyDraft" type="text" maxlength="200" :disabled="busy"
+                  :placeholder="isZh ? '或者自己填写（如：预算 220 元、不要真皮…）' : 'Or type your own preference…'"
+                  @keydown.enter.exact="!$event.isComposing && ($event.preventDefault(), submitClarify())"/>
+                <button type="button" class="primary" :disabled="busy || !clarifyDraft.trim()" @click="submitClarify">确认</button>
+              </div>
+            </section>
+            <div v-else-if="i === messages.length - 1 && m.suggestions?.length" class="row suggestions">
               <button v-for="tip in m.suggestions" :key="tip" :disabled="busy" @click="send(tip)">{{ tip }}<Icon name="arrow"/></button>
             </div>
           </article>

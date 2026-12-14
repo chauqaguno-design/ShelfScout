@@ -128,7 +128,26 @@ main > .notice { margin: 0 0 16px }
 .bundle-item svg, .report button svg { color: var(--teal) }
 .suggestions, .skills { margin-top: 14px }
 .suggestions button { text-align: left; border-radius: 20px; color: var(--teal); border-color: #c8dfdb }
-.suggestions button svg, .skill svg, .link svg { width: 14px; height: 14px }
+.suggestions button svg, .skill svg, .link svg, .clarify-card svg { width: 14px; height: 14px }
+.clarify-card {
+  margin-top: 14px; padding: 12px 14px; border-radius: 12px;
+  background: #f5fbfa; border: 1px solid #c5e2dc;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.clarify-head { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--teal) }
+.clarify-options { gap: 7px }
+.clarify-options button {
+  text-align: left; border-radius: 20px; font-size: 13px; padding: 6px 12px;
+  color: var(--teal); background: white; border-color: #b9dcd5;
+}
+.clarify-options button:hover:not(:disabled) { background: var(--mint); border-color: var(--teal) }
+.clarify-custom { display: flex; gap: 8px; align-items: center; margin: 0; padding: 0; border: 0; background: none }
+.clarify-custom input {
+  flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--ink);
+  padding: 7px 11px; border-radius: 8px; border: 1px solid #cfe0dd; background: white;
+}
+.clarify-custom input:focus { outline: 2px solid #99d5ca; outline-offset: -1px; border-color: var(--teal) }
+.clarify-custom button { flex: none; padding: 7px 14px; font-size: 13px }
 .skill { color: #066748; background: #e6f7ef; font-weight: 500; border: 1px solid #cdeedf; padding-block: 1px }
 .skills, .saved { color: var(--teal); font-size: 13px; gap: 6px }
 .saved { margin-top: 8px; border-radius: 8px; background: #f3faf8; padding: 5px 10px }

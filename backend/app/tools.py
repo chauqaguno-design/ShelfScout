@@ -282,9 +282,51 @@ def _update(ledger: PreferenceLedger, delta: _Delta) -> None:
                 mark_cleared(ledger, field, value is None)
 
 
-def _blocked(field):
-    return {"error": f"变更 {field} 会放宽硬条件，请先征得用户同意",
-            "code": "CONSENT_REQUIRED", "field": field}, []
+def _blocked(field, options: list[str] | None = None):
+    payload = {
+        "error": f"变更 {field} 会放宽硬条件，请先征得用户同意",
+        "code": "CONSENT_REQUIRED",
+        "field": field,
+    }
+    if options:
+        payload["clarification_options"] = options[:3]
+    return payload, []
+
+
+def _clarification_options(
+    field: str, before: PreferenceLedger, after: PreferenceLedger, defaults: dict, *, locale: str
+) -> list[str]:
+    """Generate 2-3 clickable, self-authorizing Chinese clarification options."""
+    if locale != "zh":
+        return []
+    opts: list[str] = []
+    default_b = defaults.get("typical_max_budget_cny")
+    if field in ("max_price_usd", "bundle_budget_usd"):
+        if default_b is not None:
+            opts.append(f"预算恢复到 {float(default_b):g} 元")
+        after_b = getattr(after, field, None)
+        before_b = getattr(before, field, None)
+        if after_b is not None and (default_b is None or float(after_b) != float(default_b)):
+            opts.append(f"预算放宽到 {float(after_b):g} 元")
+        if before_b is not None:
+            opts.append(f"继续按 {float(before_b):g} 元以内")
+        opts.append("预算不限")
+    elif field == "category":
+        if after.category:
+            if default_b is not None and before.max_price_usd is not None and before.max_price_usd < float(default_b):
+                opts.append(f"改挑{after.category}，预算 {float(default_b):g} 元")
+            opts.append(f"改挑{after.category}")
+        if before.category:
+            opts.append(f"继续看{before.category}")
+    elif field in ("excluded_terms", "excluded_material"):
+        removed = list(set(before.excluded_terms) - set(after.excluded_terms))
+        term = removed[0] if removed else defaults.get("excluded_material", "")
+        if term:
+            opts.extend([f"本次取消排除{term}", f"忘掉长期避开{term}偏好", f"继续保留排除{term}"])
+    else:
+        label = {"material": "材质", "color": "颜色", "brand": "品牌", "min_rating": "评分"}.get(field, field)
+        opts.extend([f"去掉{label}限制", f"保留当前{label}要求"])
+    return [o for o in dict.fromkeys(opts) if 1 <= len(o) <= 24][:3]
 
 
 def _apply_delta(ledger, request, turn, standalone, zh_meta: dict | None = None):
@@ -354,13 +396,17 @@ def _apply_delta(ledger, request, turn, standalone, zh_meta: dict | None = None)
             turn.locale == "zh"
             and verify_relaxation_quote(auth_quote, turn.user_message, conflict=conflict, new_budget=new_b)
         ):
-            return _blocked(conflict)
+            mem_ctx = turn.memories if turn.shopping_for == "self" else {}
+            opts = _clarification_options(conflict, before, after, mem_ctx, locale=turn.locale)
+            return _blocked(conflict, opts)
     material = defaults.get("excluded_material")
     if (material and canonical_term(material) in map(canonical_term, request.revoke_terms)
             and canonical_term(material) not in map(canonical_term, request.exclude_terms)):
         mat_ok = turn.locale == "zh" and verify_relaxation_quote(auth_quote, turn.user_message, conflict="excluded_material")
         if not standalone and not mat_ok:
-            return _blocked("excluded_material")
+            mem_ctx = turn.memories if turn.shopping_for == "self" else {}
+            opts = _clarification_options("excluded_material", before, after, mem_ctx, locale=turn.locale)
+            return _blocked("excluded_material", opts)
         mark_cleared(proposed, "excluded_material", True)
     if set(map(canonical_term, after.hard_constraints.values())) & set(
         map(canonical_term, after.excluded_terms)

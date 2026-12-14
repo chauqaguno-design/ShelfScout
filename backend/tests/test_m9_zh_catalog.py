@@ -658,6 +658,70 @@ def test_astra_p0_and_p1_security_and_retrieval_fixes():
     assert [p.parent_asin for p in res_batch.products] == ["a0011223344556677"]
 
 
+def test_zh_consent_required_and_zero_hit_emit_interactive_clarification():
+    from app.llm import ToolCall
+
+    conn = db.connect_db(":memory:")
+    _seed_zh_db(conn)
+    db.upsert_user_memory(conn, "typical_max_budget_cny", "150", source="explicit", source_quote="平时预算150")
+    # Seed session with temporary ¥100 hat ledger (simulating E09 T5 -> T6)
+    state = db.load_state(conn, "s-clarify")
+    state.ledger = PreferenceLedger(category="帽子", max_price_usd=100.0)
+    db.save_state(conn, "s-clarify", state)
+
+    class ClarifyStubLLM:
+        def __init__(self):
+            self.n = 0
+
+        def chat(self, messages, tools=None, response_format=None):
+            self.n += 1
+            if self.n == 1:
+                # Model tries to clear ¥100 temp budget -> CONSENT_REQUIRED with clarification_options!
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCall("c1", "update_preferences", {
+                        "set_category": "菜刀",
+                        "set_max_price_cny": None,
+                        "user_authorization_quote": "帽子算了，还是给我挑菜刀",
+                    })],
+                    usage=LLMUsage(),
+                )
+            return LLMResponse(
+                content=json.dumps({
+                    "reply": "上一轮看帽子设了 100 元上限，切回菜刀需要恢复平时 150 元预算吗？",
+                    "ask_attribute": "max_price_cny",
+                    "product_asins": [],
+                    "suggestions": [],
+                }, ensure_ascii=False),
+                tool_calls=[],
+                usage=LLMUsage(),
+            )
+
+    res = ShoppingLeadAgent(conn, ClarifyStubLLM(), category_skus=True).run_turn("s-clarify", "帽子算了，还是给我挑菜刀")
+    assert "恢复平时 150 元预算吗" in res.reply
+    assert res.ask_attribute == "max_price_cny"
+    assert any("150" in opt for opt in res.suggestions)
+
+    # Zero-hit search emits ask_attribute="relaxation" + clickable suggestions
+    class ZeroHitStubLLM:
+        def __init__(self):
+            self.n = 0
+
+        def chat(self, messages, tools=None, response_format=None):
+            self.n += 1
+            if self.n == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCall("z1", "search_catalog", {"query": "菜刀", "category": "菜刀", "material": "纯真丝", "max_price_cny": 120})],
+                    usage=LLMUsage(),
+                )
+            return LLMResponse(content='{"reply":"暂无","product_asins":[]}', tool_calls=[], usage=LLMUsage())
+
+    res_zero = ShoppingLeadAgent(conn, ZeroHitStubLLM(), category_skus=True).run_turn("s-zero", "找 120 元以内纯真丝菜刀")
+    assert res_zero.ask_attribute == "relaxation"
+    assert len(res_zero.suggestions) >= 1 and all(len(s) <= 24 for s in res_zero.suggestions)
+
+
 def test_zh_structured_material_veto_and_compound_head_and_sku_keys():
     from app.preferences import TurnConstraints, filters_for
     from app.schemas import TraceStep
