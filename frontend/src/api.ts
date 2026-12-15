@@ -5,12 +5,31 @@ import type {
   MemoryFact, MemoryRevision, PreferenceLedger, PreferencePatchRequest, ProductDetailResponse,
 } from './types'
 
+const userKey = 'shelfscout_user_id'
+// Keep the request identity paired with this tab's visible session.
+let activeUserId = localStorage.getItem(userKey) || 'default'
+
+export function getActiveUserId() {
+  return activeUserId
+}
+
+export function setActiveUserId(uid: string) {
+  activeUserId = uid || 'default'
+  localStorage.setItem(userKey, activeUserId)
+}
+
+function withUser(init?: RequestInit): RequestInit {
+  const headers = new Headers(init?.headers)
+  headers.set('X-User-Id', getActiveUserId())
+  return { ...init, headers }
+}
+
 function post(body: unknown): RequestInit {
   return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch('/api' + path, init)
+  const response = await fetch('/api' + path, withUser(init))
   const data = await response.json().catch(() => null)
   if (response.status === 504 && path === '/checkout/confirm' && data?.error_code === 'POST_COMMIT_TIMEOUT')
     return data
@@ -76,7 +95,7 @@ export async function streamChat(
   sessionId: string, message: string, onEvent: (event: ChatEvent) => void | Promise<void>, signal?: AbortSignal,
 ) {
   const body: ChatStreamRequest = { session_id: sessionId, message }
-  const response = await fetch('/api/chat/stream', { ...post(body), signal })
+  const response = await fetch('/api/chat/stream', withUser({ ...post(body), signal }))
   if (!response.ok || !response.body) throw new Error('对话连接失败 · HTTP ' + response.status)
   const reader = response.body.getReader()
   const decoder = new TextDecoder()

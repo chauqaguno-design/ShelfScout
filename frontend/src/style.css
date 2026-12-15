@@ -210,6 +210,13 @@ body:has(.evidence[open]) { overflow: hidden }
 /* Navigation and the optional engineering controls */
 .bar button:not(.primary) { border-color: transparent; gap: 6px; padding-inline: 9px }
 .bar .primary { padding-inline: 14px }
+.user-switch {
+  margin-left: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--paper); color: var(--ink); font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.user-switch:hover:not(:disabled) { color: var(--teal); border-color: #9dcec6; background: #f5fbf9 }
+.user-switch:focus-visible { outline: 2px solid #59ada3; outline-offset: 2px }
+.user-switch:disabled { color: #8491a3; cursor: not-allowed }
 .switch { width: 28px; background: #d6dfdf; border-radius: 12px; padding: 3px }
 .switch::before { content: ""; display: block; background: white; width: 10px; height: 10px; border-radius: 50% }
 [aria-pressed=true] .switch { background: var(--teal) }
@@ -345,6 +352,7 @@ details[open] summary { margin-bottom: 12px }
   .bar { justify-content: space-between; gap: 3px }
   .brand { font-size: 16px; gap: 7px; width: 100%; margin-bottom: 4px }
   .brand i { width: 26px; height: 26px }
+  .user-switch { margin-left: auto; font-size: 12px }
   .bar button, .bar button:not(.primary), .bar .primary { padding: 6px 3px; font-size: 12px; gap: 3px }
   .bar button svg, form small { display: none }
   .count { padding: 1px 4px }

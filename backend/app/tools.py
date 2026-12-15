@@ -7,9 +7,12 @@ from pydantic import BaseModel, Field
 
 from app.checkout import create_quote_snapshot, ensure_skus_for_product, list_active_coupons
 from app.constraints import canonical_term, normalize, validate_candidate, record_rejection
-from app.db import detect_catalog_locale, get_product, list_user_memories, retract_user_memory, upsert_user_memory
+from app.db import (
+    DEFAULT_USER_ID, detect_catalog_locale, get_product, list_user_memories,
+    retract_user_memory, upsert_user_memory,
+)
 from app.preferences import (
-    TurnConstraints,
+    TurnContext,
     filters_for,
     item_preferences,
     mark_cleared,
@@ -537,11 +540,15 @@ def execute_tool(
     session_id: str | None = None,
     usd_to_cny: float = 7.25,
     category_skus: bool = False,
-    turn: TurnConstraints | None = None,
+    turn: TurnContext | None = None,
+    user_id: str = DEFAULT_USER_ID,
     event: TraceStep | None = None,
     retriever=None,
     reranker=None,
 ) -> tuple[dict, list[ProductRecord]]:
+    # Identity is bound by the server, never taken from the model's arguments.
+    if turn is not None:
+        user_id = turn.user_id
     if name == "manage_user_memory":
         req_mem = _MemoryOpZh.model_validate(args)
         if turn is None:
@@ -550,7 +557,8 @@ def execute_tool(
             return {"error": "代购/送礼模式下严禁读写个人长期记忆", "code": "THIRD_PARTY_ISOLATION"}, []
         if err := verify_memory_quote(req_mem.source_quote, turn.user_message, action=req_mem.action):
             return {"error": err, "code": "MEMORY_POLICY_BLOCKED"}, []
-        origin = dict(source="explicit", source_quote=req_mem.source_quote, source_session_id=session_id)
+        origin = dict(source="explicit", source_quote=req_mem.source_quote,
+                      source_session_id=session_id, user_id=user_id)
         if req_mem.action == "retract":
             changed = retract_user_memory(conn, req_mem.key, **origin)
             turn.memories.pop(req_mem.key, None)
@@ -586,7 +594,10 @@ def execute_tool(
         return {"name": skill.name, "body": body}, []
     standalone = turn is None and session_id is None
     if isinstance(request, (_Delta, _Search)) and turn is None:
-        turn = TurnConstraints(memories={m.key: m.value for m in list_user_memories(conn)}, locale=locale)
+        turn = TurnContext(
+            memories={m.key: m.value for m in list_user_memories(conn, user_id=user_id)},
+            locale=locale, user_id=user_id,
+        )
     if isinstance(request, _Delta):
         return _apply_delta(ledger, request, turn, standalone, zh_meta=zh_meta)
     if isinstance(request, _Search):
@@ -618,7 +629,7 @@ def execute_tool(
                     if event:
                         record_rejection(event.rejected, row[0], verdict)
                     return _blocked("quote")
-        quote = create_quote_snapshot(conn, session_id, **request.model_dump())
+        quote = create_quote_snapshot(conn, session_id, user_id=user_id, **request.model_dump())
         return quote.model_dump(), []
 
     ids = [request.parent_asin] if isinstance(request, _Detail) else request.parent_asins

@@ -4,7 +4,7 @@ import json
 import re
 
 from app.constraints import category_words
-from app.db import get_product
+from app.db import DEFAULT_USER_ID, get_product
 from app.memory import clean_quote, rejection_reason
 from app.preferences import _TYPES
 from app.schemas import MemoryFact, PreferenceLedger, SessionContext
@@ -44,7 +44,7 @@ def build_turn_state_snapshot(
     return _json(state)
 
 
-def recent_episodes(conn, message, category):
+def recent_episodes(conn, message, category, *, user_id: str = DEFAULT_USER_ID):
     terms = category_words(category or "")
     terms.update(t.removesuffix("s") for t in re.findall(r"[a-z0-9_-]{3,}", message.lower()))
     aliases = {**_TYPES, "鞋": "shoe", "包": "bag", "运动鞋": "sneaker", "裤": "pant"}
@@ -55,8 +55,10 @@ def recent_episodes(conn, message, category):
     if not terms:
         return []
     ranked = []
-    for row in conn.execute("""SELECT event_type,parent_asin,title,category,brand,price_usd,
-                               reason,tags_json FROM episodic_events ORDER BY event_id DESC LIMIT 200"""):
+    for row in conn.execute(
+        """SELECT event_type,parent_asin,title,category,brand,price_usd,reason,tags_json
+           FROM episodic_events WHERE user_id=? ORDER BY event_id DESC LIMIT 200""", (user_id,)
+    ):
         event = dict(row)
         tags = event.pop("tags_json")
         joined = " ".join([event["category"], event["title"], event["brand"], tags])
@@ -74,7 +76,7 @@ def recent_episodes(conn, message, category):
 
 
 def prepare_turn(conn, session_id, message, ledger, recent, rate, third_party, history, memories,
-                 context=None):
+                 context=None, *, user_id: str = DEFAULT_USER_ID):
     candidates = dict.fromkeys(c for c in _ID.findall(message) if any(x.isdigit() for x in c))
     grounded, hints = {}, []
     for asin in list(candidates)[:4]:
@@ -86,10 +88,11 @@ def prepare_turn(conn, session_id, message, ledger, recent, rate, third_party, h
                 hint["price_usd"] = product.price_usd
             hints.append(hint)
     pending = conn.execute(
-        """SELECT quote_id FROM quote_snapshots WHERE session_id=? AND status='PENDING'
-           AND julianday(expires_at)>julianday('now') ORDER BY rowid DESC LIMIT 1""", (session_id,)
+        """SELECT quote_id FROM quote_snapshots WHERE session_id=? AND user_id=? AND status='PENDING'
+           AND julianday(expires_at)>julianday('now') ORDER BY rowid DESC LIMIT 1""",
+        (session_id, user_id),
     ).fetchone()
-    episodes = [] if third_party else recent_episodes(conn, message, ledger.category)
+    episodes = [] if third_party else recent_episodes(conn, message, ledger.category, user_id=user_id)
     if (history or third_party or memories or recent or pending or hints or episodes
             or ledger != PreferenceLedger()):
         snapshot = build_turn_state_snapshot(

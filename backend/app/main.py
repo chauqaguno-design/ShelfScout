@@ -2,13 +2,13 @@
 
 import asyncio
 import json
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 from weakref import WeakValueDictionary
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -29,6 +29,16 @@ from app.preferences import active_preferences, mark_cleared
 from app.llm import DeepSeekClient
 from app.schemas import ProductRecord, QuoteSnapshot, SkuInfo
 from app.translate import ensure_titles_zh
+
+
+def _request_user_id(x_user_id: str | None = Header(None, alias="X-User-Id")) -> str:
+    try:
+        return db.normalize_user_id(x_user_id)
+    except ValueError as exc:
+        raise HTTPException(400, "非法的 X-User-Id 请求头") from exc
+
+
+UserId = Annotated[str, Depends(_request_user_id)]
 
 
 class ChatStreamRequest(BaseModel):
@@ -155,8 +165,8 @@ def _stage_view(conn, stage, rate):
     }
 
 
-def _save_turn_stage(conn, result):
-    stage = db.load_stage(conn, result.session_id)
+def _save_turn_stage(conn, result, *, user_id: str = db.DEFAULT_USER_ID):
+    stage = db.load_stage(conn, result.session_id, user_id=user_id)
     if result.products:
         stage["product_asins"] = [p.parent_asin for p in result.products]
         stage["active_tab"] = "results"
@@ -170,7 +180,7 @@ def _save_turn_stage(conn, result):
     if result.pending_quote or result.bundle_estimate:
         stage["active_tab"] = "shortlist"
     with conn:
-        db.save_stage(conn, result.session_id, stage)
+        db.save_stage(conn, result.session_id, stage, user_id=user_id)
 
 
 def create_app(
@@ -212,7 +222,7 @@ def create_app(
             cache = InMemoryCache()
     cache_backend = "redis" if isinstance(cache, RedisCache) else "memory"
 
-    api = FastAPI(title="ShelfScout")
+    api = FastAPI(title="ShelfScout", dependencies=[Depends(_request_user_id)])
     api.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -229,6 +239,17 @@ def create_app(
         with guard:
             return locks.setdefault(session_id, Lock())
 
+    @contextmanager
+    def session_db(session_id: str, user_id: str):
+        with closing(connect_db(path)) as conn:
+            owner = db.session_owner(conn, session_id)
+            if owner is not None and owner != user_id:
+                raise HTTPException(403, "会话不属于当前用户")
+            try:
+                yield conn
+            except db.SessionOwnershipError as exc:  # Concurrent first write.
+                raise HTTPException(403, "会话不属于当前用户") from exc
+
     @api.get("/api/health")
     def health():
         with closing(connect_db(path)) as conn:
@@ -243,21 +264,20 @@ def create_app(
         }
 
     @api.post("/api/chat/stream")
-    async def chat(req: ChatStreamRequest):
-        loop = asyncio.get_running_loop()
-        queue = asyncio.Queue()
+    def chat(req: ChatStreamRequest, user_id: UserId):
+        # Authorize before StreamingResponse sends the HTTP status.
+        with session_db(req.session_id, user_id) as conn, conn:
+            if req.message.strip() and len(req.message) <= 2000:
+                db.ensure_session(conn, req.session_id, user_id=user_id)
 
-        def enqueue(event):
-            loop.call_soon_threadsafe(queue.put_nowait, event)
-
-        def run():
+        def run(enqueue):
             with session_lock(req.session_id), closing(connect_db(path)) as conn:
                 agent = ShoppingLeadAgent(
                     conn, make_llm(), cache=cache, usd_to_cny=rate, category_skus=category_skus,
                     retriever=retriever,
                     reranker=reranker,
                 )
-                result = agent.run_turn(req.session_id, req.message, on_event=enqueue)
+                result = agent.run_turn(req.session_id, req.message, on_event=enqueue, user_id=user_id)
                 quote = result.pending_quote
                 card = _enrich_quote(conn, quote, rate) if quote else None
                 card_product = card["product"] if card else None
@@ -274,11 +294,17 @@ def create_app(
                 titles = ensure_titles_zh(conn, products_to_show, active_translator)
                 for item in items:
                     item.title_zh = titles.get(item.parent_asin)
-                _save_turn_stage(conn, result)
+                _save_turn_stage(conn, result, user_id=user_id)
                 return result, card
 
         async def stream():
-            worker = asyncio.create_task(asyncio.to_thread(run))
+            loop = asyncio.get_running_loop()
+            queue = asyncio.Queue()
+
+            def enqueue(event):
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+
+            worker = asyncio.create_task(asyncio.to_thread(run, enqueue))
             worker.add_done_callback(lambda _: queue.put_nowait(None))
             try:
                 while (event := await queue.get()) is not None:
@@ -319,24 +345,24 @@ def create_app(
         })
 
     @api.post("/api/checkout/bundle-quote")
-    def bundle_quote(req: BundleQuoteRequest):
-        with session_lock(req.session_id), closing(connect_db(path)) as conn:
+    def bundle_quote(req: BundleQuoteRequest, user_id: UserId):
+        with session_lock(req.session_id), session_db(req.session_id, user_id) as conn:
             try:
                 quote = create_bundle_quote_snapshot(
                     conn, req.session_id, [(i.sku_id, i.quantity) for i in req.items],
-                    req.coupon_code, auto_best_coupon=req.auto_best_coupon,
+                    req.coupon_code, auto_best_coupon=req.auto_best_coupon, user_id=user_id,
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
             return _enrich_quote(conn, quote, rate)
 
     @api.post("/api/checkout/confirm")
-    def confirm(req: CheckoutConfirmRequest):
-        with closing(connect_db(path)) as conn:
+    def confirm(req: CheckoutConfirmRequest, user_id: UserId):
+        with session_lock(req.session_id), session_db(req.session_id, user_id) as conn:
             try:
                 res = confirm_order(
                     conn, req.session_id, req.quote_id, req.idempotency_key, cache=cache,
-                    simulate_timeout_after_commit=req.simulate_timeout_after_commit,
+                    simulate_timeout_after_commit=req.simulate_timeout_after_commit, user_id=user_id,
                 )
                 return res.model_dump()
             except SimulatedPostCommitTimeout:
@@ -375,69 +401,75 @@ def create_app(
             }
 
     @api.get("/api/memories")
-    def memories():
+    def memories(user_id: UserId):
         with closing(connect_db(path)) as conn:
-            return {"items": [m.model_dump() for m in db.list_user_memories(conn)]}
+            return {"items": [m.model_dump() for m in db.list_user_memories(conn, user_id=user_id)]}
 
     @api.get("/api/memories/history")
-    def history(key: str | None = None):
+    def history(user_id: UserId, key: str | None = None):
         with closing(connect_db(path)) as conn:
-            return {"items": db.memory_history(conn, key)}
+            return {"items": db.memory_history(conn, key, user_id=user_id)}
 
     @api.get("/api/episodic")
-    def episodic():
+    def episodic(user_id: UserId):
         with closing(connect_db(path)) as conn:
-            rows = conn.execute("SELECT * FROM episodic_events ORDER BY event_id DESC")
+            rows = conn.execute(
+                "SELECT * FROM episodic_events WHERE user_id=? ORDER BY event_id DESC", (user_id,)
+            )
             return {"items": [dict(row) for row in rows]}
 
     @api.delete("/api/episodic/{event_id}")
-    def delete_episode(event_id: int):
+    def delete_episode(event_id: int, user_id: UserId):
         with closing(connect_db(path)) as conn, conn:
-            conn.execute("DELETE FROM episodic_events WHERE event_id=?", (event_id,))
+            conn.execute(
+                "DELETE FROM episodic_events WHERE event_id=? AND user_id=?", (event_id, user_id)
+            )
             return {"ok": True, "event_id": event_id}
 
     @api.put("/api/memories/{key}")
-    def put_memory(key: str, req: MemoryUpsertRequest):
+    def put_memory(key: str, req: MemoryUpsertRequest, user_id: UserId):
         try:
             key, value = memory.validate_and_normalize_memory(key, req.value, locale=locale)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         with closing(connect_db(path)) as conn:
-            fact = db.upsert_user_memory(conn, key, value, req.source)
-            invalidate_sessions(cache, conn)
+            fact = db.upsert_user_memory(conn, key, value, req.source, user_id=user_id)
+            invalidate_sessions(cache, conn, user_id=user_id)
             return fact
 
     @api.post("/api/memories/{key}/retract")
-    def retract_memory(key: str):
+    def retract_memory(key: str, user_id: UserId):
         with closing(connect_db(path)) as conn:
-            db.retract_user_memory(conn, key)
-            invalidate_sessions(cache, conn)
+            db.retract_user_memory(conn, key, user_id=user_id)
+            invalidate_sessions(cache, conn, user_id=user_id)
             return {"ok": True, "key": key}
 
     @api.delete("/api/memories/{key}")
-    def delete_memory(key: str, purge: bool = True, mode: Literal["purge", "retract"] | None = None):
+    def delete_memory(
+        key: str, user_id: UserId, purge: bool = True, mode: Literal["purge", "retract"] | None = None
+    ):
         if mode == "retract" or (mode is None and not purge):
-            return retract_memory(key)
+            return retract_memory(key, user_id)
         with closing(connect_db(path)) as conn:
-            db.delete_user_memory(conn, key)
-            invalidate_sessions(cache, conn)
+            db.delete_user_memory(conn, key, user_id=user_id)
+            invalidate_sessions(cache, conn, user_id=user_id)
             return {"ok": True, "key": key}
 
     @api.delete("/api/memories")
-    def clear_memories():
+    def clear_memories(user_id: UserId):
         with closing(connect_db(path)) as conn:
-            count = db.clear_user_memories(conn)
-            invalidate_sessions(cache, conn)
+            count = db.clear_user_memories(conn, user_id=user_id)
+            invalidate_sessions(cache, conn, user_id=user_id)
             return {"ok": True, "deleted": count}
 
     @api.patch("/api/sessions/{session_id}/preferences")
-    def patch_preferences(session_id: str, req: PreferencePatchRequest):
-        with session_lock(session_id), closing(connect_db(path)) as conn:
-            state = load_state(conn, session_id)
+    def patch_preferences(session_id: str, req: PreferencePatchRequest, user_id: UserId):
+        with session_lock(session_id), session_db(session_id, user_id) as conn:
+            state = load_state(conn, session_id, user_id=user_id)
             ledger, _ = state.active
             before = ledger.model_dump()
             if state.shopping_for == "self":
-                defaults = {m.key: m.value for m in db.list_user_memories(conn)}
+                defaults = {m.key: m.value for m in db.list_user_memories(conn, user_id=user_id)}
                 if req.clear_max_price and (
                     "typical_max_budget_usd" in defaults or "typical_max_budget_cny" in defaults
                 ):
@@ -457,35 +489,38 @@ def create_app(
             with conn:
                 if ledger.model_dump() != before:
                     state.context.clear_selection()
-                    expire_pending_quotes(conn, session_id)
-                    db.clear_recommendations(conn, session_id, state.shopping_for == "third_party")
-                db.save_state(conn, session_id, state)
-            invalidate_sessions(cache, conn, session_id)
+                    expire_pending_quotes(conn, session_id, user_id=user_id)
+                    db.clear_recommendations(
+                        conn, session_id, state.shopping_for == "third_party", user_id=user_id
+                    )
+                db.save_state(conn, session_id, state, user_id=user_id)
+            invalidate_sessions(cache, conn, session_id, user_id=user_id)
             return ledger
 
     @api.put("/api/sessions/{session_id}/shortlist")
-    def shortlist(session_id: str, req: ShortlistRequest):
-        with session_lock(session_id), closing(connect_db(path)) as conn, conn:
+    def shortlist(session_id: str, req: ShortlistRequest, user_id: UserId):
+        with session_lock(session_id), session_db(session_id, user_id) as conn, conn:
             ids = list(dict.fromkeys(req.asins))
             products = _products(conn, ids, rate)
             if len(products) != len(ids):
                 raise HTTPException(400, "清单中有不存在的商品")
-            stage = db.load_stage(conn, session_id)
+            stage = db.load_stage(conn, session_id, user_id=user_id)
             stage["shortlist_asins"] = ids
-            db.save_stage(conn, session_id, stage)
+            db.save_stage(conn, session_id, stage, user_id=user_id)
             return {"shortlist": products, "shortlist_summary": summarize_shortlist(conn, products)}
 
-    def candidates(conn, session_id, req):
+    def candidates(conn, session_id, req, user_id):
         source = get_product(conn, req.parent_asin, rate)
         if not source:
             raise HTTPException(404, "找不到原商品")
-        ledger = active_preferences(conn, load_state(conn, session_id))
+        state = load_state(conn, session_id, user_id=user_id)
+        ledger = active_preferences(conn, state, user_id=user_id)
         return swap_candidates(conn, source, ledger, req.goal, req.exclude_asins, rate)
 
     @api.post("/api/sessions/{session_id}/swap")
-    def swap(session_id: str, req: SwapRequest):
-        with closing(connect_db(path)) as conn:
-            items = candidates(conn, session_id, req)
+    def swap(session_id: str, req: SwapRequest, user_id: UserId):
+        with session_db(session_id, user_id) as conn:
+            items = candidates(conn, session_id, req, user_id)
             if items and active_translator is not None:
                 recs = [ProductRecord(**{k: it[k] for k in ProductRecord.model_fields}) for it in items]
                 ensure_titles_zh(conn, recs, active_translator)
@@ -495,15 +530,15 @@ def create_app(
                     "message": "" if items else "当前条件下没有符合要求的同类替代款。"}
 
     @api.patch("/api/sessions/{session_id}/stage")
-    def patch_stage(session_id: str, req: StagePatch):
-        with session_lock(session_id), closing(connect_db(path)) as conn, conn:
-            stage = db.load_stage(conn, session_id)
+    def patch_stage(session_id: str, req: StagePatch, user_id: UserId):
+        with session_lock(session_id), session_db(session_id, user_id) as conn, conn:
+            stage = db.load_stage(conn, session_id, user_id=user_id)
             stage["active_tab"] = req.active_tab
             if change := req.replace:
                 old, new = change.parent_asin, change.replacement_asin
                 ids = stage["product_asins"] + stage["shortlist_asins"]
                 if old not in ids or new not in {
-                    p["parent_asin"] for p in candidates(conn, session_id, change)
+                    p["parent_asin"] for p in candidates(conn, session_id, change, user_id)
                 }:
                     raise HTTPException(409, "商品或偏好已变化，请重新选择替代款")
                 for key in ("product_asins", "shortlist_asins"):
@@ -511,70 +546,78 @@ def create_app(
                 for key in ("compare_report", "bundle_estimate"):
                     if stage[key] and any(i["parent_asin"] == old for i in stage[key]["items"]):
                         stage[key] = None
-                state = load_state(conn, session_id)
+                state = load_state(conn, session_id, user_id=user_id)
                 third_party = state.shopping_for == "third_party"
                 if old in state.context.last_bundle_asins:
                     state.context.last_bundle_asins = []
                     state.context.last_bundle_final_cents = None
                 state.context.last_recommended_asins = stage["product_asins"]
-                db.save_state(conn, session_id, state)
-                invalidate_sessions(cache, conn, session_id)
-                recent = db.load_recent_asins(conn, session_id, third_party)
+                db.save_state(conn, session_id, state, user_id=user_id)
+                invalidate_sessions(cache, conn, session_id, user_id=user_id)
+                recent = db.load_recent_asins(conn, session_id, third_party, user_id=user_id)
                 recent["recent_search"] = stage["product_asins"]
                 if not stage["compare_report"]:
                     recent.pop("recent_compare", None)
-                db.save_recent_asins(conn, session_id, recent, third_party)
+                db.save_recent_asins(conn, session_id, recent, third_party, user_id=user_id)
                 conn.execute(
                     """UPDATE quote_snapshots SET status='EXPIRED'
-                       WHERE session_id=? AND status='PENDING'
+                       WHERE session_id=? AND user_id=? AND status='PENDING'
                        AND (sku_id IN (SELECT sku_id FROM skus WHERE parent_asin=?)
                             OR quote_id IN (SELECT quote_id FROM quote_items JOIN skus USING(sku_id)
                                             WHERE parent_asin=?))""",
-                    (session_id, old, old),
+                    (session_id, user_id, old, old),
                 )
-            db.save_stage(conn, session_id, stage)
+            db.save_stage(conn, session_id, stage, user_id=user_id)
             return {"active_tab": stage["active_tab"]}
 
     @api.get("/api/sessions/{session_id}")
-    def session(session_id: str):
-        with closing(connect_db(path)) as conn:
+    def session(session_id: str, user_id: UserId):
+        with session_db(session_id, user_id) as conn:
             conn.execute("BEGIN")
-            state = load_state(conn, session_id)
+            state = load_state(conn, session_id, user_id=user_id)
             ledger, history = state.active
             row = conn.execute(
-                """SELECT * FROM quote_snapshots WHERE session_id=? AND status='PENDING'
+                """SELECT * FROM quote_snapshots WHERE session_id=? AND user_id=? AND status='PENDING'
                    AND julianday(expires_at)>julianday('now') ORDER BY rowid DESC LIMIT 1""",
-                (session_id,),
+                (session_id, user_id),
             ).fetchone()
             pending = _enrich_quote(conn, quote_from_row(conn, row), rate) if row else None
             orders = conn.execute(
-                "SELECT * FROM orders WHERE session_id=? ORDER BY rowid DESC", (session_id,)
+                "SELECT * FROM orders WHERE session_id=? AND user_id=? ORDER BY rowid DESC",
+                (session_id, user_id),
             )
             traces = []
             for item in conn.execute(
-                "SELECT * FROM traces WHERE session_id=? ORDER BY trace_id DESC LIMIT 5",
-                (session_id,),
+                """SELECT traces.* FROM traces JOIN sessions USING(session_id)
+                   WHERE session_id=? AND user_id=? ORDER BY trace_id DESC LIMIT 5""",
+                (session_id, user_id),
             ):
                 trace = dict(item)
                 trace["steps"] = json.loads(trace.pop("trace_json"))
                 trace["usage"] = json.loads(trace.pop("usage_json"))
                 traces.append(trace)
             return {
-                "session_id": session_id, "preferences": ledger, "history": history,
+                "session_id": session_id, "user_id": user_id, "preferences": ledger, "history": history,
                 "shopping_for": state.shopping_for,
-                "memories": [m.model_dump() for m in db.list_user_memories(conn)],
-                "stage": _stage_view(conn, db.load_stage(conn, session_id), rate),
+                "memories": [m.model_dump() for m in db.list_user_memories(conn, user_id=user_id)],
+                "stage": _stage_view(conn, db.load_stage(conn, session_id, user_id=user_id), rate),
                 "pending_quote": pending, "orders": [_enrich_order(conn, o) for o in orders],
                 "recent_traces": traces, "active_coupons": list_active_coupons(conn),
             }
 
     @api.post("/api/sessions/{session_id}/reset")
-    def reset(session_id: str):
-        with session_lock(session_id), closing(connect_db(path)) as conn:
+    def reset(session_id: str, user_id: UserId):
+        with session_lock(session_id), session_db(session_id, user_id) as conn:
             with conn:
-                conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
-                expire_pending_quotes(conn, session_id)
-            invalidate_sessions(cache, conn, session_id)
+                # Keep ownership of the retained traces and orders after reset.
+                conn.execute(
+                    """UPDATE sessions SET preferences_json='{}', messages_json='[]', stage_json='{}',
+                       recent_asins_json='{}', third_party_recent_json='{}', scope_json='{}',
+                       state_version=state_version+1, updated_at=CURRENT_TIMESTAMP
+                       WHERE session_id=? AND user_id=?""", (session_id, user_id),
+                )
+                expire_pending_quotes(conn, session_id, user_id=user_id)
+            invalidate_sessions(cache, conn, session_id, user_id=user_id)
         return {"ok": True, "session_id": session_id}
 
     @api.get("/api/products/{parent_asin}")

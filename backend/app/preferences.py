@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 
 from app.constraints import canonical_term, category_words, has_cjk, normalize
-from app.db import detect_catalog_locale, list_user_memories
+from app.db import DEFAULT_USER_ID, detect_catalog_locale, list_user_memories
 from app.memory import _COLORS, _MATERIALS, explicit_exclusions, strip_invisible
 from app.schemas import PreferenceLedger, SearchFilters
 
@@ -32,12 +32,13 @@ _HARD_KEY_ALIASES = {
 
 
 @dataclass
-class TurnConstraints:
+class TurnContext:
     shopping_for: str = "self"
     memories: dict[str, str] = field(default_factory=dict)
     searches: dict = field(default_factory=dict)
     locale: str = "en"
     user_message: str = ""
+    user_id: str = DEFAULT_USER_ID
 
     @property
     def budget_key(self) -> str:
@@ -71,12 +72,16 @@ class TurnConstraints:
         return result, applied, overridden
 
 
-def active_preferences(conn, state, *, locale: str | None = None):
+# Existing callers construct the same per-turn context as TurnConstraints.
+TurnConstraints = TurnContext
+
+
+def active_preferences(conn, state, *, locale: str | None = None, user_id: str = DEFAULT_USER_ID):
     if state.shopping_for == "third_party":
         return state.third_party_ledger
     loc = locale or detect_catalog_locale(conn)
-    defaults = {m.key: m.value for m in list_user_memories(conn)}
-    return TurnConstraints(memories=defaults, locale=loc).resolve(state.ledger)[0]
+    defaults = {m.key: m.value for m in list_user_memories(conn, user_id=user_id)}
+    return TurnContext(memories=defaults, locale=loc, user_id=user_id).resolve(state.ledger)[0]
 
 
 def mark_cleared(ledger, key, cleared):

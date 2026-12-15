@@ -4,6 +4,8 @@ import time
 from contextlib import suppress
 from typing import Protocol
 
+from app.db import DEFAULT_USER_ID
+
 
 class CacheStore(Protocol):
     def get(self, key: str) -> str | None: ...
@@ -24,6 +26,9 @@ class InMemoryCache:
             self._data.pop(key, None)
 
     def get(self, key: str) -> str | None:
+        # Resolve legacy local lookups without storing a second, unscoped copy.
+        if key.startswith("shelfscout:session:"):
+            key = session_key(key.removeprefix("shelfscout:session:"))
         self._evict_if_expired(key)
         item = self._data.get(key)
         return item[0] if item is not None else None
@@ -78,16 +83,18 @@ def build_cache(redis_url: str = "") -> CacheStore:
     return cache
 
 
-def session_key(session_id):
-    return f"shelfscout:session:{session_id}"
+def session_key(session_id: str, user_id: str = DEFAULT_USER_ID) -> str:
+    return f"shelfscout:u:{user_id}:session:{session_id}"
 
 
-def invalidate_sessions(cache, conn, session_id=None):
-    """Personal defaults are shared by all sessions of the local shopper."""
+def invalidate_sessions(cache, conn, session_id=None, *, user_id: str = DEFAULT_USER_ID):
+    """Invalidate one session or all sessions sharing this shopper's defaults."""
     if cache is None:
         return
-    keys = [session_key(session_id)] if session_id is not None else [
-        session_key(row[0]) for row in conn.execute("SELECT session_id FROM sessions")
+    keys = [session_key(session_id, user_id)] if session_id is not None else [
+        session_key(row[0], user_id) for row in conn.execute(
+            "SELECT session_id FROM sessions WHERE user_id=?", (user_id,)
+        )
     ]
     with suppress(Exception):
         if keys and isinstance(cache, RedisCache):

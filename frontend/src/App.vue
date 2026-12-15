@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { bundleQuote, couponRule, getProductDetail, cacheRate, clearMemories, deleteMemory, getHealth, getSession, memoryCandidates, money, newId,
-  memoryHistory, patchPreferences, patchStage, putShortlist, retractMemory, saveMemory, streamChat, triggerDrift } from './api'
+  getActiveUserId, setActiveUserId, memoryHistory, patchPreferences, patchStage, putShortlist, retractMemory, saveMemory, streamChat, triggerDrift } from './api'
 import type { Replacement, Tab, DriftMode, DriftResult, Health, MemoryFact, MemoryRevision, Message, PreferencePatchRequest,
   ProductRecord, QuoteCardData, Session, SkuInfo, SkuQuantity, Trace } from './types'
 import ProductDrawer from './components/ProductDrawer.vue'
@@ -28,7 +28,14 @@ const drills = computed<Record<DriftMode, string>>(() => ({
   stockout: '模拟售罄', version_bump: '模拟改版本', restock: '恢复库存原价',
 }))
 const storageKey = 'shelfscout_session_id'
-let sessionId = localStorage.getItem(storageKey) || newId(), turnGeneration = 0
+const activeUser = ref(getActiveUserId())
+const legacySession = localStorage.getItem(storageKey)
+if (legacySession) {
+  if (!localStorage.getItem(storageKey + ':default'))
+    localStorage.setItem(storageKey + ':default', legacySession)
+  localStorage.removeItem(storageKey)
+}
+let sessionId: string, turnGeneration = 0
 const activeController = shallowRef<AbortController>()
 const health = ref<Health>(), session = ref<Session>(), trace = ref<Trace>()
 const messages = ref<Message[]>([]), card = ref<QuoteCardData>(), diff = ref<DriftResult>()
@@ -67,6 +74,8 @@ function show(view: 'preferences' | 'orders') {
 }
 async function refresh() {
   const state = await getSession(sessionId)
+  if (state.user_id !== activeUser.value || state.session_id !== sessionId)
+    throw new Error('当前会话已切换')
   session.value = state
   memories.value = state.memories
   card.value = state.pending_quote ?? undefined
@@ -121,7 +130,10 @@ const tags = computed(() => {
 const eligible = computed(() => memoryCandidates(prefs.value, cur.value))
 const revisions = ref<MemoryRevision[]>([]), historyOpen = ref(false)
 const loadHistory = async () => {
-  if (historyOpen.value) revisions.value = (await memoryHistory()).items
+  if (!historyOpen.value) return
+  const uid = activeUser.value
+  const { items } = await memoryHistory()
+  if (uid === activeUser.value && historyOpen.value) revisions.value = items
 }
 function toggleHistory(event: Event) {
   historyOpen.value = (event.target as HTMLDetailsElement).open
@@ -173,14 +185,22 @@ function stop() {
   activeController.value = undefined
   status.value = ''
 }
+function switchUser() {
+  setActiveUserId(activeUser.value)
+  historyOpen.value = false
+  revisions.value = []
+  memories.value = []
+  drillSku.value = ''
+  hydrate()
+}
 function hydrate(fresh = false) {
   stop()
-  if (fresh) {
-    sessionId = newId()
-    session.value = card.value = trace.value = undefined
-    messages.value = []
-  }
-  localStorage.setItem(storageKey, sessionId)
+  const key = storageKey + ':' + activeUser.value
+  sessionId = fresh ? newId() : localStorage.getItem(key) || newId()
+  localStorage.setItem(key, sessionId)
+  session.value = card.value = trace.value = undefined
+  messages.value = []
+  clarifyDraft.value = ''
   edited.value = drawer.value = false
   diff.value = undefined
   asin.value = null
@@ -303,8 +323,13 @@ async function drill(mode: DriftMode) {
 
 <template>
   <header>
-    <div class="wrap bar">
-      <div class="row brand"><i><Icon name="bag"/></i>ShelfScout · 寻架</div>
+    <div class="wrap bar topbar">
+      <div class="row brand"><i><Icon name="bag"/></i>ShelfScout · 寻架
+        <select v-model="activeUser" class="user-switch" aria-label="切换用户" :disabled="busy" @change="switchUser">
+          <option value="default">默认用户 A</option>
+          <option value="demo_b">演示用户 B</option>
+        </select>
+      </div>
       <button @click="show('preferences')"><Icon name="sliders"/>我的偏好<span class="count">{{ tags.length + memories.length }}</span></button>
       <button @click="show('orders')"><Icon name="receipt"/>历史订单<span class="count">{{ session?.orders.length ?? 0 }}</span></button>
       <button :aria-pressed="engineering" @click="engineering = !engineering; drawer = false">
@@ -350,7 +375,7 @@ async function drill(mode: DriftMode) {
             </div>
           </div>
           <p v-else>说「记住我平时穿 M 码」，下次购物时沿用。</p>
-          <details class="memory-history" @toggle="toggleHistory">
+          <details :key="activeUser" class="memory-history" @toggle="toggleHistory">
             <summary>变更历史 / 冲突溯源</summary>
             <p v-if="!revisions.length">{{ busy ? '正在读取…' : '暂无变更记录' }}</p>
             <div v-for="r in revisions" :key="r.id">

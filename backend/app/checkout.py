@@ -6,7 +6,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from app.constraints import has_cjk, normalize, validate_candidate
-from app.db import detect_catalog_locale, get_product, load_state, record_episode, row_to_product
+from app.db import (
+    DEFAULT_USER_ID, detect_catalog_locale, ensure_session, get_product, load_state,
+    record_episode, row_to_product,
+)
 from app.preferences import active_preferences, filters_for, item_preferences
 from app.schemas import (
     SearchFilters,
@@ -150,24 +153,26 @@ def _sku(conn, sku_id):
 
 
 def create_quote_snapshot(
-    conn, session_id, sku_id, quantity=1, coupon_code=None, ttl_seconds=180
+    conn, session_id, sku_id, quantity=1, coupon_code=None, ttl_seconds=180,
+    *, user_id: str = DEFAULT_USER_ID,
 ) -> QuoteSnapshot:
     # Legacy callers can have multiple independent single-SKU quotes pending.
     return _create_quote(conn, session_id, [(sku_id, quantity)], coupon_code,
-                         auto_best_coupon=False, ttl_seconds=ttl_seconds, replace_pending=False)
+                         auto_best_coupon=False, ttl_seconds=ttl_seconds, replace_pending=False,
+                         user_id=user_id)
 
 
 def create_bundle_quote_snapshot(
     conn, session_id, items: list[tuple[str, int]], coupon_code: str | None = None, *,
-    auto_best_coupon: bool = True, ttl_seconds: int = 180,
+    auto_best_coupon: bool = True, ttl_seconds: int = 180, user_id: str = DEFAULT_USER_ID,
 ) -> QuoteSnapshot:
     return _create_quote(conn, session_id, items, coupon_code,
                          auto_best_coupon=auto_best_coupon, ttl_seconds=ttl_seconds,
-                         replace_pending=True)
+                         replace_pending=True, user_id=user_id)
 
 
 def _create_quote(conn, session_id, items, coupon_code, *, auto_best_coupon, ttl_seconds,
-                  replace_pending):
+                  replace_pending, user_id: str = DEFAULT_USER_ID):
     quantities = {}
     for sku_id, qty in items:
         if not isinstance(sku_id, str) or not sku_id.strip():
@@ -179,8 +184,9 @@ def _create_quote(conn, session_id, items, coupon_code, *, auto_best_coupon, ttl
         raise ValueError("Expected 1–8 distinct SKUs")
 
     with conn:
+        ensure_session(conn, session_id, user_id=user_id)
         if replace_pending:
-            expire_pending_quotes(conn, session_id)
+            expire_pending_quotes(conn, session_id, user_id=user_id)
         lines = []
         for sku_id, qty in sorted(quantities.items()):
             sku = _sku(conn, sku_id)
@@ -219,11 +225,11 @@ def _create_quote(conn, session_id, items, coupon_code, *, auto_best_coupon, ttl
         conn.execute(
             """INSERT INTO quote_snapshots(quote_id, session_id, sku_id, quantity, unit_price_cents,
                sku_version, coupon_code, discount_cents, final_price_cents, status, expires_at,
-               subtotal_cents, item_count)
+               subtotal_cents, item_count, user_id)
                VALUES (:quote_id, :session_id, :sku_id, :quantity, :unit_price_cents, :sku_version,
                        :coupon_code, :discount_cents, :final_price_cents, :status, :expires_at,
-                       :subtotal_cents, :item_count)""",
-            quote.model_dump(exclude={"items"}),
+                       :subtotal_cents, :item_count, :user_id)""",
+            {**quote.model_dump(exclude={"items"}), "user_id": user_id},
         )
         conn.executemany(
             """INSERT INTO quote_items(quote_id,line_index,sku_id,quantity,unit_price_cents,sku_version)
@@ -286,10 +292,10 @@ def simulate_sku_drift(
         return _sku(conn, sku_id)
 
 
-def expire_pending_quotes(conn, session_id: str) -> int:
+def expire_pending_quotes(conn, session_id: str, *, user_id: str = DEFAULT_USER_ID) -> int:
     return conn.execute(
-        "UPDATE quote_snapshots SET status='EXPIRED' WHERE session_id=? AND status='PENDING'",
-        (session_id,),
+        """UPDATE quote_snapshots SET status='EXPIRED'
+           WHERE session_id=? AND user_id=? AND status='PENDING'""", (session_id, user_id),
     ).rowcount
 
 
@@ -451,7 +457,7 @@ def _reject(code):
 
 def confirm_order(
     conn: sqlite3.Connection, session_id, quote_id, idempotency_key, *,
-    cache=None, simulate_timeout_after_commit=False,
+    cache=None, simulate_timeout_after_commit=False, user_id: str = DEFAULT_USER_ID,
 ) -> ConfirmOrderResult:
     """SQLite owns idempotency even if the optional session cache is unavailable."""
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
@@ -463,17 +469,20 @@ def confirm_order(
             "SELECT * FROM orders WHERE idempotency_key=?", (idempotency_key,)
         ).fetchone()
         if prior:
-            if (prior["session_id"], prior["quote_id"]) != (session_id, quote_id):
+            if (prior["user_id"], prior["session_id"], prior["quote_id"]) != (user_id, session_id, quote_id):
                 return _reject("IDEMPOTENCY_CONFLICT")
             return ConfirmOrderResult(
                 ok=True, idempotent_replay=True, order=order_from_row(conn, prior)
             )
         row = conn.execute(
-            "SELECT * FROM quote_snapshots WHERE quote_id=? AND session_id=?", (quote_id, session_id)
+            "SELECT * FROM quote_snapshots WHERE quote_id=? AND session_id=? AND user_id=?",
+            (quote_id, session_id, user_id),
         ).fetchone()
         if not row:
             return _reject("QUOTE_NOT_FOUND")
-        status_sql = "UPDATE quote_snapshots SET status=? WHERE quote_id=? AND status='PENDING'"
+        status_sql = """UPDATE quote_snapshots SET status=?
+                        WHERE quote_id=? AND session_id=? AND user_id=? AND status='PENDING'"""
+        owner = (quote_id, session_id, user_id)
         if row["status"] == "EXPIRED":
             return _reject("QUOTE_EXPIRED")
         if row["status"] != "PENDING":
@@ -482,7 +491,7 @@ def confirm_order(
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=UTC)
         if datetime.now(UTC) >= expires:
-            conn.execute(status_sql, ("EXPIRED", quote_id))
+            conn.execute(status_sql, ("EXPIRED", *owner))
             return _reject("QUOTE_EXPIRED")
 
         q = quote_from_row(conn, row)
@@ -512,7 +521,7 @@ def confirm_order(
                     drift = "VERSION_CONFLICT"
                     break
         if drift:
-            conn.execute(status_sql, ("DRIFTED", quote_id))
+            conn.execute(status_sql, ("DRIFTED", *owner))
         else:
             if q.coupon_code is not None:
                 redeemed = conn.execute(
@@ -522,15 +531,15 @@ def confirm_order(
                 if redeemed.rowcount != 1:
                     conn.rollback()
                     return _reject("COUPON_EXHAUSTED")
-            if conn.execute(status_sql, ("CONFIRMED", quote_id)).rowcount != 1:
+            if conn.execute(status_sql, ("CONFIRMED", *owner)).rowcount != 1:
                 conn.rollback()
                 return _reject("QUOTE_NOT_PENDING")
             order_id = uuid4().hex
             row = conn.execute(
-                """INSERT INTO orders(order_id, idempotency_key, session_id, quote_id, sku_id,
+                """INSERT INTO orders(order_id, idempotency_key, user_id, session_id, quote_id, sku_id,
                    quantity, coupon_code, subtotal_cents, discount_cents, final_price_cents, item_count)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
-                (order_id, idempotency_key, session_id, quote_id, q.sku_id, q.quantity,
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+                (order_id, idempotency_key, user_id, session_id, quote_id, q.sku_id, q.quantity,
                  q.coupon_code, q.subtotal_cents, q.discount_cents, q.final_price_cents, q.item_count),
             ).fetchone()
             inserted = conn.executemany(
@@ -543,14 +552,14 @@ def confirm_order(
                 raise sqlite3.IntegrityError("Incomplete order items")
             for item in q.items:
                 record_episode(conn, session_id, "order_confirmed", item.parent_asin,
-                               price=item.unit_price_cents / 100)
+                               price=item.unit_price_cents / 100, user_id=user_id)
             order = order_from_row(conn, row)
 
     # Release the write lock before catalog search or simulated response loss.
     if drift:
         alternatives = find_substitutes(
             conn, sku.parent_asin, line.unit_price_cents / 100,
-            ledger=active_preferences(conn, load_state(conn, session_id)),
+            ledger=active_preferences(conn, load_state(conn, session_id, user_id=user_id), user_id=user_id),
             exclude_asins=[item.parent_asin for item in q.items],
         )
         return ConfirmOrderResult(

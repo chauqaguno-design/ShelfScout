@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,15 @@ from typing import Any
 from app.schemas import CatalogCoverageStats, LLMUsage, PreferenceLedger, ProductRecord, TraceStep
 from app.schemas import MemoryFact, SessionState
 from app.memory import clean_quote
+
+DEFAULT_USER_ID = "default"
+
+
+def normalize_user_id(raw: str | None) -> str:
+    user_id = (raw or "").strip() or DEFAULT_USER_ID
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", user_id):
+        raise ValueError("Invalid user_id")
+    return user_id
 
 
 def _to_flat_text(value: Any) -> str:
@@ -55,10 +65,30 @@ def _ensure_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+class _ShelfScoutConnection(sqlite3.Connection):
+    """Keep positional order imports from the pre-user schema working."""
+
+    def execute(self, sql, parameters=(), /):
+        try:
+            return super().execute(sql, parameters)
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "table orders has 14 columns but 13 values were supplied":
+                raise
+            insert = re.match(r"\s*INSERT\s+INTO\s+orders\b(?=\s+(?:SELECT|VALUES)\b)", sql, re.I)
+            if not insert:
+                raise
+            columns = """(order_id,idempotency_key,session_id,quote_id,sku_id,quantity,
+                          item_count,coupon_code,subtotal_cents,discount_cents,final_price_cents,
+                          status,created_at)"""
+            return super().execute(insert.group() + columns + sql[insert.end():], parameters)
+
+
 def connect_db(db_path: str | Path) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
+    conn = sqlite3.connect(
+        str(path), timeout=15.0, check_same_thread=False, factory=_ShelfScoutConnection
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
@@ -82,7 +112,8 @@ _CHECKOUT_HEADERS = {
         final_price_cents INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'PENDING',
         expires_at TEXT NOT NULL,
-        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        user_id TEXT NOT NULL DEFAULT 'default'
     """,
     "orders": """
         order_id TEXT PRIMARY KEY,
@@ -97,7 +128,8 @@ _CHECKOUT_HEADERS = {
         discount_cents INTEGER NOT NULL,
         final_price_cents INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'CONFIRMED',
-        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        user_id TEXT NOT NULL DEFAULT 'default'
     """,
 }
 
@@ -114,6 +146,11 @@ def _init_checkout(conn: sqlite3.Connection) -> None:
             for table, definition in _CHECKOUT_HEADERS.items():
                 conn.execute(f"CREATE TABLE IF NOT EXISTS {table} ({definition})")
                 columns = {r[1]: r[3] for r in conn.execute(f"PRAGMA table_info({table})")}
+                if "user_id" not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default'")
+                    # Legacy checkout could precede the first chat in a session.
+                    conn.execute(f"""INSERT OR IGNORE INTO sessions(session_id, preferences_json, messages_json)
+                                     SELECT DISTINCT session_id, '{{}}', '[]' FROM {table}""")
                 if not columns["sku_id"] and {"subtotal_cents", "item_count"} <= columns.keys():
                     continue
                 migrated = True
@@ -131,6 +168,9 @@ def _init_checkout(conn: sqlite3.Connection) -> None:
                 conn.execute(f"DROP TABLE {table}")
                 conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
 
+            for table in _CHECKOUT_HEADERS:
+                conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_user_id "
+                             f"ON {table}(user_id, session_id)")
             conn.execute("""CREATE TABLE IF NOT EXISTS quote_items (
                 quote_id TEXT NOT NULL REFERENCES quote_snapshots(quote_id) ON DELETE CASCADE,
                 line_index INTEGER NOT NULL,
@@ -161,6 +201,67 @@ def _init_checkout(conn: sqlite3.Connection) -> None:
                     raise sqlite3.IntegrityError("Invalid foreign keys after checkout migration")
     finally:
         conn.execute(f"PRAGMA foreign_keys={foreign_keys}")
+
+
+def _init_memories(conn: sqlite3.Connection) -> None:
+    # Rename both sides together so SQLite keeps the old foreign keys intact
+    # until the new revision chain and its active facts have been copied.
+    tables = ("user_memory_revisions", "user_memories")
+    columns = {t: [r[1] for r in conn.execute(f"PRAGMA table_info({t})")] for t in tables}
+    rebuild = any(cols and "user_id" not in cols for cols in columns.values())
+    if rebuild:
+        for table in tables:
+            if columns[table]:
+                conn.execute(f"ALTER TABLE {table} RENAME TO {table}_legacy")
+
+    conn.execute("""CREATE TABLE IF NOT EXISTS user_memory_revisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT NOT NULL DEFAULT 'default',
+        key TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        operation TEXT NOT NULL CHECK (operation IN ('set','retract')),
+        value TEXT,
+        source TEXT NOT NULL,
+        source_quote TEXT,
+        source_session_id TEXT,
+        source_turn_index INTEGER,
+        supersedes_id INTEGER REFERENCES user_memory_revisions(id),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (user_id, key, version)
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS user_memories (
+        user_id TEXT NOT NULL DEFAULT 'default',
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'explicit',
+        revision_id INTEGER REFERENCES user_memory_revisions(id),
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, key)
+    )""")
+    if not rebuild:
+        return
+
+    for table in tables:
+        if columns[table]:
+            names = ",".join(columns[table])
+            conn.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM {table}_legacy")
+    # Preserve the AUTOINCREMENT high-water mark even after a previous purge.
+    conn.execute("""UPDATE sqlite_sequence SET seq=max(seq, coalesce((
+                    SELECT seq FROM sqlite_sequence WHERE name='user_memory_revisions_legacy'
+                    ), 0)) WHERE name='user_memory_revisions'""")
+    if "revision_id" not in columns["user_memories"]:
+        conn.execute("""INSERT INTO user_memory_revisions
+                        (user_id,key,version,operation,value,source,created_at)
+                        SELECT user_id,key,1,'set',value,source,updated_at FROM user_memories
+                        WHERE true ON CONFLICT(user_id,key,version) DO NOTHING""")
+        conn.execute("""UPDATE user_memories SET revision_id=(
+                        SELECT id FROM user_memory_revisions WHERE key=user_memories.key
+                        AND user_id=user_memories.user_id ORDER BY version DESC LIMIT 1)""")
+    for table in reversed(tables):
+        if columns[table]:
+            conn.execute(f"DROP TABLE {table}_legacy")
+        if conn.execute(f"PRAGMA foreign_key_check({table})").fetchone():
+            raise sqlite3.IntegrityError("Invalid foreign keys after memory migration")
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -227,23 +328,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             remaining_uses INTEGER NOT NULL DEFAULT 100 CHECK(remaining_uses >= 0)
         );
 
-        CREATE TABLE IF NOT EXISTS user_memory_revisions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            key TEXT NOT NULL,
-            version INTEGER NOT NULL,
-            operation TEXT NOT NULL CHECK (operation IN ('set','retract')),
-            value TEXT,
-            source TEXT NOT NULL,
-            source_quote TEXT,
-            source_session_id TEXT,
-            source_turn_index INTEGER,
-            supersedes_id INTEGER REFERENCES user_memory_revisions(id),
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE (key, version)
-        );
-
         CREATE TABLE IF NOT EXISTS episodic_events (
             event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL DEFAULT 'default',
             event_type TEXT NOT NULL CHECK (event_type IN ('order_confirmed','item_rejected')),
             session_id TEXT NOT NULL,
             parent_asin TEXT,
@@ -256,16 +343,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
-        CREATE TABLE IF NOT EXISTS user_memories (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            source TEXT NOT NULL DEFAULT 'explicit',
-            revision_id INTEGER REFERENCES user_memory_revisions(id),
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-
         CREATE TABLE IF NOT EXISTS sessions (
             session_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'default',
             preferences_json TEXT NOT NULL,
             messages_json TEXT NOT NULL,
             stage_json TEXT NOT NULL DEFAULT '{}',
@@ -286,15 +366,18 @@ def init_db(conn: sqlite3.Connection) -> None:
     )
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        if "revision_id" not in {r[1] for r in conn.execute("PRAGMA table_info(user_memories)")}:
-            conn.execute("ALTER TABLE user_memories ADD COLUMN revision_id INTEGER "
-                         "REFERENCES user_memory_revisions(id)")
-            conn.execute("""INSERT INTO user_memory_revisions
-                            (key,version,operation,value,source,created_at)
-                            SELECT key,1,'set',value,source,updated_at FROM user_memories""")
-            conn.execute("""UPDATE user_memories SET revision_id=(
-                            SELECT id FROM user_memory_revisions WHERE key=user_memories.key)""")
+        _init_memories(conn)
+        if "user_id" not in {r[1] for r in conn.execute("PRAGMA table_info(episodic_events)")}:
+            conn.execute("ALTER TABLE episodic_events ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default'")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_episodic_user_id "
+                     "ON episodic_events(user_id, event_id DESC)")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if "user_id" not in columns:
+            conn.execute("ALTER TABLE sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default'")
+            # Previously reset sessions can still own traces.
+            conn.execute("""INSERT OR IGNORE INTO sessions(session_id, preferences_json, messages_json)
+                            SELECT DISTINCT session_id, '{}', '[]' FROM traces""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
         if "state_version" not in columns:
             conn.execute("ALTER TABLE sessions ADD COLUMN state_version INTEGER NOT NULL DEFAULT 0")
         for column in ("recent_asins_json", "stage_json", "scope_json", "third_party_recent_json"):
@@ -335,75 +418,90 @@ def tokenize_zh(text: str) -> str:
         return text
 
 
-def list_user_memories(conn) -> list[MemoryFact]:
-    return [MemoryFact(**dict(r)) for r in conn.execute("SELECT * FROM user_memories ORDER BY key")]
+def list_user_memories(conn, *, user_id: str = DEFAULT_USER_ID) -> list[MemoryFact]:
+    return [MemoryFact(**dict(r)) for r in conn.execute(
+        "SELECT * FROM user_memories WHERE user_id=? ORDER BY key", (user_id,)
+    )]
 
 
-def memory_history(conn, key=None):
+def memory_history(conn, key=None, *, user_id: str = DEFAULT_USER_ID):
     return [dict(row) for row in conn.execute(
-        """SELECT * FROM user_memory_revisions WHERE ? IS NULL OR key=?
+        """SELECT * FROM user_memory_revisions WHERE user_id=? AND (? IS NULL OR key=?)
            ORDER BY created_at DESC, id DESC""",
-        (key, key),
+        (user_id, key, key),
     )]
 
 
 def _revise(conn, key, value, source, *, source_quote=None, source_session_id=None,
-            source_turn_index=None):
+            source_turn_index=None, user_id: str = DEFAULT_USER_ID):
     with conn:
         # Serialize the read/compare/append, including two simultaneous first writes.
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-        current = conn.execute("SELECT * FROM user_memories WHERE key=?", (key,)).fetchone()
+        current = conn.execute(
+            "SELECT * FROM user_memories WHERE user_id=? AND key=?", (user_id, key)
+        ).fetchone()
         if value is None and not current:
             return False
         if current and current["value"] == value:
             return MemoryFact(**dict(current))
         prev = conn.execute(
-            "SELECT id,version FROM user_memory_revisions WHERE key=? ORDER BY version DESC LIMIT 1",
-            (key,),
+            """SELECT id,version FROM user_memory_revisions WHERE user_id=? AND key=?
+               ORDER BY version DESC LIMIT 1""", (user_id, key),
         ).fetchone()
         revision = conn.execute(
-            """INSERT INTO user_memory_revisions(key,version,operation,value,source,source_quote,
-               source_session_id,source_turn_index,supersedes_id) VALUES (?,?,?,?,?,?,?,?,?)""",
-            (key, prev["version"] + 1 if prev else 1, "set" if value is not None else "retract",
+            """INSERT INTO user_memory_revisions(user_id,key,version,operation,value,source,source_quote,
+               source_session_id,source_turn_index,supersedes_id) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (user_id, key, prev["version"] + 1 if prev else 1, "set" if value is not None else "retract",
              value, source, clean_quote(source_quote or "") or None, source_session_id,
              source_turn_index, prev["id"] if prev else None),
         ).lastrowid
         if value is None:
-            conn.execute("DELETE FROM user_memories WHERE key=?", (key,))
+            conn.execute("DELETE FROM user_memories WHERE user_id=? AND key=?", (user_id, key))
             return True
         row = conn.execute(
-            """INSERT INTO user_memories(key,value,source,revision_id) VALUES (?,?,?,?)
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value, source=excluded.source,
+            """INSERT INTO user_memories(user_id,key,value,source,revision_id) VALUES (?,?,?,?,?)
+               ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value, source=excluded.source,
                revision_id=excluded.revision_id, updated_at=CURRENT_TIMESTAMP RETURNING *""",
-            (key, value, source, revision),
+            (user_id, key, value, source, revision),
         ).fetchone()
         return MemoryFact(**dict(row))
 
 
-def upsert_user_memory(conn, key, value, source="explicit", **origin) -> MemoryFact:
-    return _revise(conn, key, value, source, **origin)
+def upsert_user_memory(
+    conn, key, value, source="explicit", *, user_id: str = DEFAULT_USER_ID, **origin
+) -> MemoryFact:
+    return _revise(conn, key, value, source, user_id=user_id, **origin)
 
 
-def retract_user_memory(conn, key, source="manual", **origin) -> bool:
-    return _revise(conn, key, None, source, **origin)
+def retract_user_memory(
+    conn, key, source="manual", *, user_id: str = DEFAULT_USER_ID, **origin
+) -> bool:
+    return _revise(conn, key, None, source, user_id=user_id, **origin)
 
 
-def delete_user_memory(conn, key) -> bool:
+def delete_user_memory(conn, key, *, user_id: str = DEFAULT_USER_ID) -> bool:
     with conn:
-        count = conn.execute("DELETE FROM user_memories WHERE key=?", (key,)).rowcount
-        count += conn.execute("DELETE FROM user_memory_revisions WHERE key=?", (key,)).rowcount
+        count = conn.execute(
+            "DELETE FROM user_memories WHERE user_id=? AND key=?", (user_id, key)
+        ).rowcount
+        count += conn.execute(
+            "DELETE FROM user_memory_revisions WHERE user_id=? AND key=?", (user_id, key)
+        ).rowcount
         return count > 0
 
 
-def clear_user_memories(conn) -> int:
+def clear_user_memories(conn, *, user_id: str = DEFAULT_USER_ID) -> int:
     with conn:
-        count = conn.execute("DELETE FROM user_memories").rowcount
-        conn.execute("DELETE FROM user_memory_revisions")
+        count = conn.execute("DELETE FROM user_memories WHERE user_id=?", (user_id,)).rowcount
+        conn.execute("DELETE FROM user_memory_revisions WHERE user_id=?", (user_id,))
         return count
 
 
-def record_episode(conn, session_id, event_type, asin, *, category="", reason="", price=None):
+def record_episode(
+    conn, session_id, event_type, asin, *, category="", reason="", price=None,
+    user_id: str = DEFAULT_USER_ID,
+):
     """Caller owns the transaction, particularly during checkout."""
     product = get_product(conn, asin) if asin else None
     if product:
@@ -412,9 +510,9 @@ def record_episode(conn, session_id, event_type, asin, *, category="", reason=""
         if price is None:
             price = product.catalog_price
     conn.execute(
-        """INSERT INTO episodic_events(event_type,session_id,parent_asin,title,category,
-           brand,price_usd,reason,tags_json) VALUES (?,?,?,?,?,?,?,?,?)""",
-        (event_type, session_id, asin, clean_quote(product.title) if product else "",
+        """INSERT INTO episodic_events(user_id,event_type,session_id,parent_asin,title,category,
+           brand,price_usd,reason,tags_json) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (user_id, event_type, session_id, asin, clean_quote(product.title) if product else "",
          clean_quote(category or "", 80),
          clean_quote(
              str(product.details.get("Brand") or product.details.get("品牌") or product.store), 80
@@ -423,8 +521,35 @@ def record_episode(conn, session_id, event_type, asin, *, category="", reason=""
     )
 
 
-def load_stage(conn, session_id: str) -> dict:
-    row = conn.execute("SELECT stage_json FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+class SessionOwnershipError(PermissionError):
+    pass
+
+
+def session_owner(conn, session_id: str) -> str | None:
+    row = conn.execute("SELECT user_id FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+    return row[0] if row else None
+
+
+def ensure_session(conn, session_id: str, *, user_id: str = DEFAULT_USER_ID) -> None:
+    """Bind on first write. A competing insert must never transfer ownership."""
+    owner = session_owner(conn, session_id)
+    if owner is None:
+        inserted = conn.execute(
+            """INSERT INTO sessions(session_id,user_id,preferences_json,messages_json)
+               VALUES (?,?,'{}','[]') ON CONFLICT(session_id) DO NOTHING""",
+            (session_id, user_id),
+        )
+        if inserted.rowcount:
+            return
+        owner = session_owner(conn, session_id)
+    if owner != user_id:
+        raise SessionOwnershipError("会话不属于当前用户")
+
+
+def load_stage(conn, session_id: str, *, user_id: str = DEFAULT_USER_ID) -> dict:
+    row = conn.execute(
+        "SELECT stage_json FROM sessions WHERE session_id=? AND user_id=?", (session_id, user_id)
+    ).fetchone()
     return {
         "product_asins": [], "compare_report": None, "bundle_estimate": None,
         "shortlist_asins": [], "active_tab": "results",
@@ -432,38 +557,45 @@ def load_stage(conn, session_id: str) -> dict:
     }
 
 
-def save_stage(conn, session_id: str, stage: dict) -> None:
+def save_stage(conn, session_id: str, stage: dict, *, user_id: str = DEFAULT_USER_ID) -> None:
+    ensure_session(conn, session_id, user_id=user_id)
     conn.execute(
-        """INSERT INTO sessions(session_id, preferences_json, messages_json, stage_json)
-           VALUES (?, '{}', '[]', ?) ON CONFLICT(session_id) DO UPDATE SET
-           stage_json=excluded.stage_json, updated_at=CURRENT_TIMESTAMP""",
-        (session_id, json.dumps(stage, ensure_ascii=False, separators=(",", ":"))),
+        """UPDATE sessions SET stage_json=?, updated_at=CURRENT_TIMESTAMP
+           WHERE session_id=? AND user_id=?""",
+        (json.dumps(stage, ensure_ascii=False, separators=(",", ":")), session_id, user_id),
     )
 
 
-def clear_recommendations(conn, session_id: str, third_party=False) -> None:
+def clear_recommendations(conn, session_id: str, third_party=False, *, user_id: str = DEFAULT_USER_ID):
     # A preference change invalidates generated work, but keep the shopper's own picks.
-    stage = load_stage(conn, session_id)
-    save_stage(conn, session_id, {"shortlist_asins": stage["shortlist_asins"]})
-    save_recent_asins(conn, session_id, {}, third_party)
+    stage = load_stage(conn, session_id, user_id=user_id)
+    save_stage(conn, session_id, {"shortlist_asins": stage["shortlist_asins"]}, user_id=user_id)
+    save_recent_asins(conn, session_id, {}, third_party, user_id=user_id)
 
 
-def load_recent_asins(conn, session_id, third_party=False) -> dict[str, list[str]]:
+def load_recent_asins(
+    conn, session_id, third_party=False, *, user_id: str = DEFAULT_USER_ID
+) -> dict[str, list[str]]:
     column = "third_party_recent_json" if third_party else "recent_asins_json"
-    row = conn.execute(f"SELECT {column} FROM sessions WHERE session_id=?",
-                       (session_id,)).fetchone()
+    row = conn.execute(f"SELECT {column} FROM sessions WHERE session_id=? AND user_id=?",
+                       (session_id, user_id)).fetchone()
     return json.loads(row[0]) if row else {}
 
 
-def save_recent_asins(conn, session_id, recent: dict[str, list[str]], third_party=False) -> None:
+def save_recent_asins(
+    conn, session_id, recent: dict[str, list[str]], third_party=False, *, user_id: str = DEFAULT_USER_ID
+) -> None:
     column = "third_party_recent_json" if third_party else "recent_asins_json"
-    conn.execute(f"UPDATE sessions SET {column}=? WHERE session_id=?",
-                 (json.dumps(recent), session_id))
+    conn.execute(f"UPDATE sessions SET {column}=? WHERE session_id=? AND user_id=?",
+                 (json.dumps(recent), session_id, user_id))
 
 
-def load_session(conn: sqlite3.Connection, session_id: str) -> tuple[PreferenceLedger, list[dict]]:
+def load_session(
+    conn: sqlite3.Connection, session_id: str, *, user_id: str = DEFAULT_USER_ID
+) -> tuple[PreferenceLedger, list[dict]]:
     row = conn.execute(
-        "SELECT preferences_json, messages_json FROM sessions WHERE session_id = ?", (session_id,)
+        "SELECT preferences_json, messages_json FROM sessions WHERE session_id=? AND user_id=?",
+        (session_id, user_id),
     ).fetchone()
     if row is None:
         return PreferenceLedger(), []
@@ -471,32 +603,33 @@ def load_session(conn: sqlite3.Connection, session_id: str) -> tuple[PreferenceL
 
 
 def save_session(
-    conn: sqlite3.Connection, session_id: str, ledger: PreferenceLedger, messages: list[dict]
+    conn: sqlite3.Connection, session_id: str, ledger: PreferenceLedger, messages: list[dict],
+    *, user_id: str = DEFAULT_USER_ID,
 ) -> None:
+    ensure_session(conn, session_id, user_id=user_id)
     conn.execute(
-        """INSERT INTO sessions(session_id, preferences_json, messages_json) VALUES (?, ?, ?)
-           ON CONFLICT(session_id) DO UPDATE SET preferences_json = excluded.preferences_json,
-               messages_json = excluded.messages_json, updated_at = CURRENT_TIMESTAMP""",
-        (session_id, ledger.model_dump_json(), json.dumps(messages, ensure_ascii=False)),
+        """UPDATE sessions SET preferences_json=?, messages_json=?, updated_at=CURRENT_TIMESTAMP
+           WHERE session_id=? AND user_id=?""",
+        (ledger.model_dump_json(), json.dumps(messages, ensure_ascii=False), session_id, user_id),
     )
 
 
-def load_state(conn, session_id) -> SessionState:
+def load_state(conn, session_id, *, user_id: str = DEFAULT_USER_ID) -> SessionState:
     row = conn.execute(
-        "SELECT preferences_json, messages_json, scope_json FROM sessions WHERE session_id=?",
-        (session_id,),
+        """SELECT preferences_json, messages_json, scope_json FROM sessions
+           WHERE session_id=? AND user_id=?""", (session_id, user_id),
     ).fetchone()
     if not row:
         return SessionState()
     return SessionState(ledger=json.loads(row[0]), messages=json.loads(row[1]), **json.loads(row[2]))
 
 
-def save_state(conn, session_id, state: SessionState):
-    save_session(conn, session_id, state.ledger, state.messages)
+def save_state(conn, session_id, state: SessionState, *, user_id: str = DEFAULT_USER_ID):
+    save_session(conn, session_id, state.ledger, state.messages, user_id=user_id)
     return conn.execute(
         """UPDATE sessions SET scope_json=?,state_version=state_version+1
-           WHERE session_id=? RETURNING state_version""",
-        (state.model_dump_json(exclude={"ledger", "messages"}), session_id),
+           WHERE session_id=? AND user_id=? RETURNING state_version""",
+        (state.model_dump_json(exclude={"ledger", "messages"}), session_id, user_id),
     ).fetchone()[0]
 
 
@@ -507,7 +640,9 @@ def save_trace(
     user_message: str,
     trace: list[TraceStep],
     usage: LLMUsage,
+    *, user_id: str = DEFAULT_USER_ID,
 ) -> None:
+    ensure_session(conn, session_id, user_id=user_id)
     conn.execute(
         """INSERT INTO traces(session_id, turn_index, user_message, trace_json, usage_json)
            VALUES (?, ?, ?, ?, ?)""",

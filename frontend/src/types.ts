@@ -201,6 +201,7 @@ export interface Stage extends Shortlist {
   active_tab: Tab
 }
 export interface Session {
+  user_id: string
   stage: Stage
   session_id: string
   preferences: PreferenceLedger

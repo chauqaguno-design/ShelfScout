@@ -13,14 +13,17 @@ from app.context import (
     append_turn, compact_messages_if_needed, compact_tool_payload, epoch_prefix, prepare_turn,
 )
 from app.constraints import validate_candidate, record_rejection
-from app.db import clear_recommendations, detect_catalog_locale, init_db, load_state, save_state, save_trace
+from app.db import (
+    DEFAULT_USER_ID, clear_recommendations, detect_catalog_locale, ensure_session,
+    init_db, load_state, save_state, save_trace,
+)
 from app.db import list_user_memories, get_product, record_episode, retract_user_memory
 from app.db import load_recent_asins, save_recent_asins, upsert_user_memory
 from app.llm import LLMClient
 from app.memory import (
     explicit_changes, is_third_party_shopping, is_self_shopping_return, rejected_item, rejection_reason,
 )
-from app.preferences import TurnConstraints, filters_for, sync_user
+from app.preferences import TurnContext, filters_for, sync_user
 from app.schemas import (
     AgentTurnResult,
     BundleEstimate,
@@ -215,7 +218,7 @@ def _zero_reply(options, *, locale: str = "en") -> tuple[str, list[str]]:
 
 def _finish(
     conn, answer, grounded, ledger, trace, step, quote, bundles, report, last_search, rate,
-    *, locale: str = "en", consent_block: tuple[str, list[str]] | None = None,
+    *, user_id: str = DEFAULT_USER_ID, locale: str = "en", consent_block: tuple[str, list[str]] | None = None,
 ):
     """Resolve every exit against current evidence, including malformed or missing final JSON."""
     sym = "¥" if locale == "zh" else "$"
@@ -232,8 +235,8 @@ def _finish(
         trace.append(guard)
     reply, ask, selected, tips = _final(answer or "", eligible, trace, step)
     if quote and conn.execute(
-        """SELECT 1 FROM quote_snapshots WHERE quote_id=? AND status='PENDING'
-           AND julianday(expires_at)>julianday('now')""", (quote.quote_id,)
+        """SELECT 1 FROM quote_snapshots WHERE quote_id=? AND user_id=? AND status='PENDING'
+           AND julianday(expires_at)>julianday('now')""", (quote.quote_id, user_id)
     ).fetchone():
         items = [get_product(conn, item.parent_asin, rate) for item in quote.items]
         return dict(pending_quote=quote, products=[p for p in items if p and
@@ -361,22 +364,23 @@ class ShoppingLeadAgent:
         self.usd_to_cny = usd_to_cny
         self.category_skus = category_skus
 
-    def _invalidate(self, session_id, third_party):
+    def _invalidate(self, session_id, third_party, *, user_id: str = DEFAULT_USER_ID):
         with self.conn:
-            expire_pending_quotes(self.conn, session_id)
-            clear_recommendations(self.conn, session_id, third_party)
+            expire_pending_quotes(self.conn, session_id, user_id=user_id)
+            clear_recommendations(self.conn, session_id, third_party, user_id=user_id)
 
-    def _load(self, session_id, key, index, version):
+    def _load(self, session_id, key, index, version, *, user_id: str = DEFAULT_USER_ID):
         if self.cache is not None and index > 1 and version is not None:
             with suppress(Exception):  # A cache outage must not block SQLite.
                 cached = json.loads(self.cache.get(key))
                 if (cached["turn"] == index - 1 and cached["state_version"] == version
                         and SessionState.model_fields.keys() <= cached.keys()):
                     return SessionState.model_validate(cached)
-        return load_state(self.conn, session_id)
+        return load_state(self.conn, session_id, user_id=user_id)
 
     def run_turn(
         self, session_id: str, user_message: str, *,
+        user_id: str = DEFAULT_USER_ID,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentTurnResult:
         start = perf_counter()
@@ -391,14 +395,16 @@ class ShoppingLeadAgent:
                 preferences=PreferenceLedger(),
                 usage=LLMUsage(),
             )
-        key = session_key(session_id)
+        with self.conn:
+            ensure_session(self.conn, session_id, user_id=user_id)
+        key = session_key(session_id, user_id)
         last = self.conn.execute(
-            """SELECT turn_index,state_version FROM traces LEFT JOIN sessions USING(session_id)
-               WHERE session_id=? ORDER BY trace_id DESC LIMIT 1""",
-            (session_id,),
+            """SELECT turn_index,state_version FROM traces JOIN sessions USING(session_id)
+               WHERE session_id=? AND user_id=? ORDER BY trace_id DESC LIMIT 1""",
+            (session_id, user_id),
         ).fetchone()
         index = last[0] + 1 if last else 1
-        state = self._load(session_id, key, index, last[1] if last else None)
+        state = self._load(session_id, key, index, last[1] if last else None, user_id=user_id)
         step, rate = 0, self.usd_to_cny
         old_scope = state.shopping_for
         if is_self_shopping_return(user_message):
@@ -417,36 +423,36 @@ class ShoppingLeadAgent:
         saved_memories = []
         for k, v, quote in changes:
             origin = dict(source="explicit", source_quote=quote, source_session_id=session_id,
-                          source_turn_index=index)
+                          source_turn_index=index, user_id=user_id)
             if v is None:
                 retract_user_memory(self.conn, k, **origin)
             else:
                 saved_memories.append(upsert_user_memory(self.conn, k, v, **origin))
         if changes:
-            invalidate_sessions(self.cache, self.conn)
+            invalidate_sessions(self.cache, self.conn, user_id=user_id)
         reason = "" if third_party else rejection_reason(user_message)
         rejected_asin = rejected_item(user_message, ctx.last_recommended_asins) if reason else None
         rejected_category = ledger.category
-        memories = [] if third_party else list_user_memories(self.conn)
-        turn = TurnConstraints(
+        memories = [] if third_party else list_user_memories(self.conn, user_id=user_id)
+        turn = TurnContext(
             state.shopping_for,
             {m.key: m.value for m in memories},
             locale=self.locale,
-            user_message=user_message,
+            user_message=user_message, user_id=user_id,
         )
         before = ledger.model_dump()
         sync_user(ledger, user_message, turn.memories, memory_only=bool(changes), locale=self.locale)
         rejected_category = rejected_category or ledger.category
         changed = before != ledger.model_dump()
-        recent = load_recent_asins(self.conn, session_id, third_party)
+        recent = load_recent_asins(self.conn, session_id, third_party, user_id=user_id)
         if switched or changed:
-            self._invalidate(session_id, third_party)
+            self._invalidate(session_id, third_party, user_id=user_id)
             if changed or third_party:
                 recent.clear()
                 ctx.clear_selection()
         frozen, grounded = prepare_turn(
             self.conn, session_id, user_message, ledger, recent, rate, third_party, history,
-            memories, ctx,
+            memories, ctx, user_id=user_id,
         )
         check.args = {"shopping_for": state.shopping_for}
         for name, items in (("preference_sync", changed), ("memory_saved", saved_memories),
@@ -592,11 +598,11 @@ class ShoppingLeadAgent:
                         category_skus=self.category_skus, turn=turn, event=event,
                     )
                     if call.name == "manage_user_memory" and "error" not in payload:
-                        invalidate_sessions(self.cache, self.conn)
+                        invalidate_sessions(self.cache, self.conn, user_id=user_id)
                         if fact_dict := payload.get("fact"):
                             saved_memories.append(MemoryFact.model_validate(fact_dict))
                     elif call.name == "update_preferences" and ledger.model_dump() != before_ledger:
-                        self._invalidate(session_id, third_party)
+                        self._invalidate(session_id, third_party, user_id=user_id)
                         recent.clear()
                         ctx.clear_selection()
                         grounded.clear()
@@ -691,7 +697,7 @@ class ShoppingLeadAgent:
         selection = _finish(
             self.conn, answer, grounded, turn.resolve(ledger)[0], trace,
             step, pending_quote, bundles, report, last_search, rate,
-            locale=self.locale, consent_block=consent_block,
+            locale=self.locale, consent_block=consent_block, user_id=user_id,
         )
         usage = LLMUsage(
             **{k: sum(getattr(t.usage, k) for t in trace if t.usage) for k in LLMUsage.model_fields}
@@ -706,12 +712,12 @@ class ShoppingLeadAgent:
         state.turn = index
         append_turn(state, frozen, result)
         with self.conn:
-            version = save_state(self.conn, session_id, state)
+            version = save_state(self.conn, session_id, state, user_id=user_id)
             if reason and (rejected_asin or rejected_category):
                 record_episode(self.conn, session_id, "item_rejected", rejected_asin,
-                               category=rejected_category, reason=reason)
-            save_recent_asins(self.conn, session_id, recent, third_party)
-            save_trace(self.conn, session_id, index, user_message, trace, usage)
+                               category=rejected_category, reason=reason, user_id=user_id)
+            save_recent_asins(self.conn, session_id, recent, third_party, user_id=user_id)
+            save_trace(self.conn, session_id, index, user_message, trace, usage, user_id=user_id)
         if self.cache is not None:
             with suppress(Exception):
                 mirror = {"state_version": version, **state.model_dump()}
