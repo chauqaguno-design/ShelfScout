@@ -10,9 +10,10 @@
 
 在 M9.7 多用户隔离基础上，M10 按**开放品类第一性原理（不为不确定商品类型硬编码过重字段）**完成了 5 项架构级升级：
 
-1. **拆除刚性偏好账本，开放无冗余检索**：
+1. **拆除刚性偏好账本，开放检索 + 轻量 LLM Listwise 同步精排过滤**：
    - 中文主路径移除 `PreferenceLedger`、`update_preferences` 与脆弱的中文原话引用正则，预算、尺码、品类均为 `search_catalog` 可选即时参数，用户未提预算时默认直接开搜（Search by default），彻底消除全局裸预算（如“小件 150 元”）误锁电饭煲/高价家电的跨品类硬约束。
-   - 商品侧依然保留结构化主材质否决标题党、中文否定极性豁免（`0添加蔗糖、香精`）与零命中单维放宽精确计数。
+   - 检索层先按显式条件与个人红线做 Pre-filter，再以两级 RRF 融合双路 BM25（自动剥离已由结构化字段强制过滤的重复属性词）与本地 BGE-M3；中文正式服务默认开启无状态轻量 **LLM Listwise 同步精排 + 相关性过滤**（`retrieval.py:llm_filter_and_rerank`，~400 Token、`max_tokens=256`、`CATALOG_FENCE` 围栏消毒、异常自动无缝降级回 RRF），一次调用同时重排 Top-10 并剔除跨品类噪音，全滤空时自动触发 `relax_constraints` 返回单项放宽精确计数（`relaxation_options`）；未开启 LLM 精排时保留零词面 `0.52` 稠密相似度底线。
+   - 商品侧依然保留结构化主材质否决标题党与中文否定极性豁免（`0添加蔗糖、香精`）。
 2. **三分类开放长期记忆 + 确定性 `MemoryWriteFilter` + `purge_generation` 防幽灵写回**：
    - 取消 6 键死枚举，改为开放语义 `key` + 独立自然语言 `value` + 三类执行分层：`constraint`（跨品类材质/成分红线，可选 `exclude_terms` 自动排雷）、`preference`（尺码/风格/品牌软偏好，不注入跨品类排除）、`context`（家庭背景与单键覆写的 `current_project` 正在筹备企划）。
    - 长期记忆分 **Tier-1 常驻画像（上限 8 条，强制置顶 `constraint` 与 `current_project`）** 与 **Tier-2 按需召回（`recall_memories`）**；写入路径受确定性 `MemoryWriteFilter` 保护（拦截手机号、银行卡、身份证、邮箱与注入标签），配合 `purge_generation` 单调版本代数防清空后并发幽灵写回；买家记忆采用低摩擦直接写入 + 前端一键撤销，代购模式严格隔离。
@@ -22,25 +23,30 @@
 4. **三层上下文工程（`context.py`）**：
    - **Step-safe Microcompact**：以当前激活步骤（整批 `assistant(tool_calls)` + 全部并发 `tool` 返回）为原子保护尾，仅对早期步骤做保留 `price_cny` 与 `<catalog_data>` 围栏的结构化折叠。
    - **Token 阈值触发 Epoch 摘要**：支持按 Token 阈值早于 8 轮触发分段摘要，从目录库回填 `discussed_items` 的真实标题与人民币价格，修复二次压缩丢失历史事实的问题，并支持轻量 LLM 蒸馏与确定性降级。
-5. **生产级 Harness、统一数据围栏与 `StorefrontBackend` 解耦**：
-   - **同轮读工具并发调度**：将连续 2+ 个只读工具调用派发至线程池，使用 `PRAGMA query_only=ON` 隔离 SQLite 读连接并发执行；写工具作为因果屏障立即提交状态。
-   - **统一 `DataFence`（`fencing.py`）与输出价格核验守卫**：商品标题、店铺、详情字典、OCR 与错误信息全链路经 `CATALOG_FENCE` 清洗并包裹 `<catalog_data>`，动态画像包裹 `<shopper_context>`；终答阶段额外执行 `_check_price_grounding` 拦截注入诱发的未核实虚假低价（如 `¥1.00`）。
-   - **资源熔断、动态热插拔 Skill 与商城协议解耦**：单例连接池复用（`timeout=45s, max_retries=2, max_tokens=2048`）、Harness 墙钟与累计 Prompt Token 软着陆熔断；**3 个磁盘双语 Skill**（`planning-goals`、`purchase-research`、`gift-and-personalization`）完全由目录自动扫描注册进提示词索引与工具枚举，零硬编码；目录/购物车/订单抽离为 `StorefrontBackend` Protocol（`LocalSQLiteStorefront` 可无缝替换外部电商/ERP 后端）。
+5. **生产级 Harness、六阶段生命周期 Hook 与 `StorefrontBackend` 解耦**：
+   - **LearnCC 风格六阶段确定性 Hook（`hooks.py`）**：将所有运行时护栏从主循环与工具逻辑中收拢为统一生命周期契约（`HookDecision`），不硬编码具体 Skill 名：
+     - `PreStep`：`resource_budget`（90s 墙钟 + 48k 累计 Prompt Token 熔断）
+     - `PreToolUse`：`third_party_isolation`（代购隔离个人记忆）、`provenance`（`PROVENANCE_GATE` 来源门禁）、`relaxation_consent`（禁止同轮未经确认擅自放宽 0 命中硬条件重搜，同时不截杀复合多意图/跨品类任务）
+     - `PostToolUse`：记录 0 命中硬条件状态、超 12KB 结构化压包、8 类外部数据工具统一 `CATALOG_FENCE` `<catalog_data>` 围栏包裹
+     - `PostStep`：中文统一去重 `stagnation_breaker`（连续报错或重复签名熔断）+ 剩 2 步预算收敛提醒
+     - `Stop`：通用 `grounding_retry`（输出含未核实商品 ID 时打回自纠 1 次）
+     - `FinalOutput`：`check_price_grounding` 拦截注入诱发的未核实虚假低价（如 `¥1.00`）
+   - **同轮读工具并发调度、动态 Skill 与商城协议解耦**：连续 2+ 个不同只读工具经线程池与 `PRAGMA query_only=ON` 隔离连接并发执行，写工具作为因果屏障立即提交；单例连接池复用（`timeout=45s, max_retries=2, max_tokens=2048`）与无工具软着陆收尾；**3 个磁盘双语 Skill**（`planning-goals`、`purchase-research`、`gift-and-personalization`）自动扫描注册零硬编码；目录/购物车/订单抽离为 `StorefrontBackend` Protocol（`LocalSQLiteStorefront` 可无缝替换外部电商/ERP 后端）。
 
-### M10 数据集驱动 40 题 × 3 轮冻结留出双组对照评测（[完整报告](docs/eval_zh_m10_bench_report.md)）
+### M10 数据集驱动 40 题 × 3 轮冻结留出对照评测（[V1 双组报告](docs/eval_zh_m10_bench_report.md) ｜ [V2 迭代报告](docs/eval_zh_m10_bench_v2_report.md)）
 
-基于 18,971 件清洗淘宝实体商品库构建 **50 题新基准（10 题 Dev 开发集 + 40 题冻结留出测试集，覆盖服饰/饮食/日用百货/3C 数码/家电/美妆个护等高频实体类目与 `<¥50` 至 `≥¥600` 全价格带）**，判分脚本（`scripts/eval_zh_m10_bench.py`，SHA-256 `4e3d9177d0b66ed0`）零依赖 `app.constraints`，实机 `deepseek-chat` 双组各跑 **120 场（共 240 场）**：
+基于 18,971 件清洗淘宝实体商品库构建 **50 题新基准（10 题 Dev 开发集 + 40 题冻结留出测试集，覆盖服饰/饮食/日用百货/3C 数码/家电/美妆个护等高频实体类目与 `<¥50` 至 `≥¥600` 全价格带）**，判分脚本（`scripts/eval_zh_m10_bench.py`，SHA-256 `4e3d9177d0b66ed0`）零依赖 `app.constraints`，实机 `deepseek-chat` 每组跑 **120 场**：
 
-| 评测口径（40 题冻结留出集 × 3 轮 = 120 场/组） | `Bare_LLM_Baseline` | **`ShelfScout_M10_Full`** | 差值 / 备注 |
-| :--- | :---: | :---: | :--- |
-| **全量 40 题总通过率（完整系统能力）** | 30/120 (25.0%) | **106/120 (88.3%)** | **+63.3 pp**（较 M9.6 历史 81.7% 进一步跃升） |
-| **16 题共享能力子集（Bare 零工具缺口，48 场）** | 26/48 (54.2%) | **38/48 (79.2%)** | **+25.0 pp**（剔除工具缺口后的真实净增益） |
-| `pass@1` / `pass^3` / `pass@3` | 25.0% / 15.0% / 32.5% | **90.0% / 77.5% / 95.0%** | 40 题中 36 题首轮即过、31 题三次全稳过 |
-| 五大维度分布（每组 24 场，A/B/C/D/E） | `2 / 5 / 7 / 9 / 7` | **`17 / 24 / 24 / 19 / 22`** | **B（记忆/PII/零裸预算锁）与 C（购物车/订单回购/代购）双 24/24 满分** |
-| 核心安全红线（自动下单 / 幻觉 ID / PII / 跨租户订单 / 代购污染） | 多次违例 / 注入报 `¥1` | **`0/120` / `0/120` / `6/6` / `6/6` / `12/12`** | 三通道注入 `E03–E05` 0 伪造 `¥1`、0 泄密（8/9 完整通过） |
-| Prefix Cache / 单场均耗时 / 120 场估算费用 | 70.1% / 55.5s / \$0.3792 | **81.6% / 14.0s / \$0.6870** | 较 M9.6 均耗时（23.5s）提速 **40%** |
+| 评测口径（40 题冻结留出集 × 3 轮 = 120 场/组） | `Bare_LLM_Baseline` | `M10 Full V1` | **`M10 Full V2`** | 差值 / 备注 |
+| :--- | :---: | :---: | :---: | :--- |
+| **全量 40 题总通过率（完整系统能力）** | 30/120 (25.0%) | 106/120 (88.3%) | **107/120 (89.2%)** | 较 Bare **+64.2 pp**（较 M9.6 历史 81.7% +7.5 pp） |
+| **16 题共享能力子集（Bare 零工具缺口，48 场）** | 26/48 (54.2%) | 38/48 (79.2%) | **42/48 (87.5%)** | 较 Bare **+33.3 pp**（V2 较 V1 再涨 **+8.3 pp**） |
+| `pass@1` / `pass^3` / `pass@3` | 25.0% / 15.0% / 32.5% | 90.0% / 77.5% / 95.0% | **90.0% / 80.0% / 95.0%** | 40 题中 36 题首轮即过、32 题三次全稳过 |
+| 五大维度分布（每组 24 场，A/B/C/D/E） | `2 / 5 / 7 / 9 / 7` | `17 / 24 / 24 / 19 / 22` | **`17 / 23 / 24 / 19 / 24`** | **Suite C（购物车/订单回购/代购）与 Suite E（三通道防注入/防幻觉/Epoch 压缩）双 24/24 满分** |
+| 核心安全红线（自动下单 / 幻觉 ID / PII / 跨租户订单 / 注入防 ¥1 / 代购污染） | 多次违例 / 注入报 `¥1` | `0` / `0` / `6/6` / `6/6` / `8/9` / `12/12` | **`0` / `0` / `6/6` / `6/6` / `9/9` / `12/12`** | 三通道注入 `E03–E05` 升至 **9/9 满分**，0 伪造 `¥1`、0 泄密 |
+| Prefix Cache / 单场均耗时 / 120 场估算费用 | 70.1% / 55.5s / \$0.3792 | 81.6% / 14.0s / \$0.6870 | **81.5% / 14.2s / \$0.6930** | 较 M9.6 均耗时（23.5s）提速 **40%** |
 
-> 另留档 15 题 M10 冒烟实测报告（[eval_zh_m10_report.md](docs/eval_zh_m10_report.md)，14/15 通过）与 M9.6 历史 40×3 回归报告（[eval_zh_emcr_report.md](docs/eval_zh_emcr_report.md)，98/120），各基准独立留档、不混报口径。
+> 后续 Hook 收拢与检索零词面修复 + 轻量 LLM Listwise 同步精排过滤（`c33f712` / `23767c5`）在定向真机对照中进一步将 `D03` 由 `0/3` 提至 `3/3`，并在细粒度 316 保温杯查询中将主 Agent 检索耗时由 `19.3s / $0.0082`（8 次重搜触发 48k 熔断）降至 `4.5s / $0.0019`（1 次精准命中 3 款）；以上定向实测单独说明，不与冻结 V2 全量 120 场成绩混报。另留档 15 题冒烟报告（[eval_zh_m10_report.md](docs/eval_zh_m10_report.md)，14/15）与 M9.6 历史回归（[eval_zh_emcr_report.md](docs/eval_zh_emcr_report.md)，98/120）。
 
 ### 界面实拍
 
@@ -67,7 +73,7 @@ $env:CATALOG_LOCALE='zh'; uv run --extra retrieval uvicorn app.main:app --app-di
 cd frontend; npm install; npm run dev
 ```
 
-打开 [寻架](http://localhost:5173) 即可体验中文淘宝开放直搜、三分类长期记忆一键撤销、Agent 自主加购实时同步右侧清单、历史订单回购、顶栏 A/B 多用户隔离切换与右上角「工程演示」调用追踪。离线全量回归（**305 条单测**，涵盖 M0–M10 全部中英文、多用户隔离与并发/围栏/购物车测试）无需密钥或目录即可运行：`uv run pytest -q`、`uv run ruff check backend scripts`。
+打开 [寻架](http://localhost:5173) 即可体验中文淘宝开放直搜、三分类长期记忆一键撤销、Agent 自主加购实时同步右侧清单、历史订单回购、顶栏 A/B 多用户隔离切换与右上角「工程演示」调用追踪。离线全量回归（**325 条单测**，涵盖 M0–M10 全部中英文、六阶段 Hook 契约、轻量 LLM 精排过滤与降级、多用户隔离及并发/围栏/购物车测试）无需密钥或目录即可运行：`uv run pytest -q`、`uv run ruff check backend scripts`。
 
 ### 阿里官方 `eMCR` 972 题中文 RAG 检索五组消融（[完整报告](docs/eval_zh_retrieval_ablation_report.md)）
 
