@@ -196,6 +196,7 @@ def create_app(
     category_skus: bool = False,
     retriever=None,
     reranker=None,
+    enable_llm_rerank: bool | None = None,
 ) -> FastAPI:
     path = (db_path or settings.database_path).resolve()
     rate = settings.usd_to_cny_rate if usd_to_cny is None else usd_to_cny
@@ -214,6 +215,11 @@ def create_app(
         if reranker is None and settings.enable_reranker:
             reranker = OnnxCrossEncoder(settings.reranker_model_dir)
     currency = "CNY" if locale == "zh" else "USD"
+    active_llm_rerank = (
+        (settings.enable_llm_rerank and locale == "zh" and llm_factory is None)
+        if enable_llm_rerank is None
+        else (enable_llm_rerank and locale == "zh")
+    )
     embed_name = (
         retriever.embedder.metadata().get("model_name")
         if retriever and getattr(retriever, "degraded_reason", "x") is None and hasattr(retriever, "embedder")
@@ -264,7 +270,7 @@ def create_app(
             "status": "ok", "total_products": total, "priced_products": priced,
             "model": settings.deepseek_model, "cache_backend": cache_backend,
             "usd_to_cny": rate, "catalog_locale": locale, "currency": currency,
-            "embedding_model": embed_name,
+            "embedding_model": embed_name, "llm_rerank_enabled": active_llm_rerank,
         }
 
     @api.post("/api/chat/stream")
@@ -276,23 +282,26 @@ def create_app(
 
         def run(enqueue):
             with session_lock(req.session_id), closing(connect_db(path)) as conn:
+                turn_llm = make_llm()
                 sf = LocalSQLiteStorefront(
                     conn,
                     usd_to_cny=rate,
                     category_skus=category_skus,
                     retriever=retriever,
                     reranker=reranker,
+                    llm_reranker=(turn_llm if active_llm_rerank else None),
                     locale=locale,
                 )
                 agent = ShoppingLeadAgent(
                     conn,
-                    make_llm(),
+                    turn_llm,
                     cache=cache,
                     usd_to_cny=rate,
                     category_skus=category_skus,
                     retriever=retriever,
                     reranker=reranker,
                     storefront=sf,
+                    enable_llm_rerank=active_llm_rerank,
                 )
                 result = agent.run_turn(req.session_id, req.message, on_event=enqueue, user_id=user_id)
                 quote = result.pending_quote

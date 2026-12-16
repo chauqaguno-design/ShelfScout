@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     enable_dense_retrieval: bool = True
     # Frozen M8B gate: E4 lost 4.44 pp in P@1 vs E3.
     enable_reranker: bool = False
+    # Lightweight stateless ~400-token LLM listwise filter + reranker for ZH catalog search.
+    enable_llm_rerank: bool = True
     usd_to_cny_rate: float = 7.25
 
     def model_post_init(self, __context) -> None:

@@ -472,13 +472,17 @@ def _search_zh(
         result, event.rejected = turn.searches[cache_key]
     else:
         if isinstance(storefront, LocalSQLiteStorefront):
+            rerank_usages: list[Any] = []
             result = storefront.search_products(
                 filters,
                 top_k=request.top_k,
                 rejected=event.rejected,
                 isolated=isolated,
                 search_fn=search_products,
+                rerank_usage_out=rerank_usages,
             )
+            if rerank_usages:
+                event.usage = rerank_usages[0]
         else:
             result = storefront.search_products(
                 filters, top_k=request.top_k, rejected=event.rejected
@@ -549,13 +553,17 @@ def _search_en(
         result, event.rejected = turn.searches[key]
     else:
         if isinstance(storefront, LocalSQLiteStorefront):
+            rerank_usages: list[Any] = []
             result = storefront.search_products(
                 filters,
                 top_k=request.top_k,
                 rejected=event.rejected,
                 isolated=isolated,
                 search_fn=search_products,
+                rerank_usage_out=rerank_usages,
             )
+            if rerank_usages:
+                event.usage = rerank_usages[0]
         else:
             result = storefront.search_products(
                 filters, top_k=request.top_k, rejected=event.rejected

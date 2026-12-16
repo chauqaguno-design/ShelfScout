@@ -504,6 +504,7 @@ class ShoppingLeadAgent:
         max_prompt_tokens: int = 48000,
         enable_post_turn_memory: bool = False,
         enable_semantic_compaction: bool = False,
+        enable_llm_rerank: bool = False,
         epoch_token_threshold: int | None = None,
     ):
         self.conn = conn
@@ -520,6 +521,7 @@ class ShoppingLeadAgent:
         self.max_prompt_tokens = max_prompt_tokens
         self.enable_post_turn_memory = enable_post_turn_memory
         self.enable_semantic_compaction = enable_semantic_compaction
+        self.enable_llm_rerank = enable_llm_rerank
         self.epoch_token_threshold = epoch_token_threshold
         self.storefront = storefront or LocalSQLiteStorefront(
             self.conn,
@@ -527,6 +529,7 @@ class ShoppingLeadAgent:
             category_skus=category_skus,
             retriever=retriever,
             reranker=reranker,
+            llm_reranker=(self.llm if (enable_llm_rerank and self.locale == "zh") else None),
             locale=self.locale,
         )
 
@@ -830,6 +833,8 @@ class ShoppingLeadAgent:
                 ev, payload, found, before_ledger = result_tuple
                 trace.append(ev)
                 last_event = ev
+                if ev.usage:
+                    hook_state.cumulative_prompt_tokens += ev.usage.prompt_tokens
                 if call.name == "manage_user_memory" and "error" not in payload:
                     invalidate_sessions(self.cache, self.conn, user_id=user_id)
                     if fact_dict := payload.get("fact"):

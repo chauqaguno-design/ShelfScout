@@ -110,6 +110,7 @@ class LocalSQLiteStorefront:
         category_skus: bool = False,
         retriever=None,
         reranker=None,
+        llm_reranker=None,
         locale: str | None = None,
     ) -> None:
         self.conn = conn
@@ -117,6 +118,7 @@ class LocalSQLiteStorefront:
         self.category_skus = category_skus
         self.retriever = retriever
         self.reranker = reranker
+        self.llm_reranker = llm_reranker
         self.locale = locale or db.detect_catalog_locale(conn)
         self.db_path = _resolve_db_path(conn)
 
@@ -146,8 +148,14 @@ class LocalSQLiteStorefront:
         rejected: list | None = None,
         isolated: bool = False,
         search_fn=None,
+        rerank_usage_out=None,
     ) -> SearchResponse:
         fn = search_fn or _search_products
+        extra: dict[str, Any] = {}
+        if self.llm_reranker is not None:
+            extra["llm_reranker"] = self.llm_reranker
+            if rerank_usage_out is not None:
+                extra["rerank_usage_out"] = rerank_usage_out
         with self._read_conn(isolated=isolated) as conn:
             return fn(
                 conn,
@@ -157,6 +165,7 @@ class LocalSQLiteStorefront:
                 rejected=rejected,
                 retriever=self.retriever,
                 reranker=self.reranker,
+                **extra,
             )
 
     def get_product(self, parent_asin: str, *, isolated: bool = False) -> ProductRecord | None:
