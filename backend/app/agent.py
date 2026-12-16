@@ -756,6 +756,8 @@ class ShoppingLeadAgent:
         repeated = 0
         previous_search = None
         grounding_retried = False
+        bundle_math_retried = False
+        skip_wrap_up = False
         consent_block: tuple[str, list[str]] | None = None
         stagnant_steps = 0
         previous_sig = None
@@ -902,6 +904,29 @@ class ShoppingLeadAgent:
                             }
                         )
                         continue
+                if (
+                    self.locale == "zh"
+                    and "planning-goals" in loaded
+                    and not bundles
+                    and not cart_updated
+                    and len(grounded) >= 2
+                    and not bundle_math_retried
+                    and step < self.max_steps
+                ):
+                    bundle_math_retried = True
+                    trace.append(TraceStep(step=step, kind="guard", name="bundle_math_retry"))
+                    messages.append(response.as_message())
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "系统核验：本轮已加载多品类凑单规划技能并查到多件候选商品，但尚未调用 "
+                                "estimate_bundle 精确试算组合总价与满减优惠。请立即调用 estimate_bundle "
+                                "核实券后金额后再输出最终 JSON。"
+                            ),
+                        }
+                    )
+                    continue
                 answer = response.content
                 break
 
@@ -1038,6 +1063,34 @@ class ShoppingLeadAgent:
                 if stagnant_steps >= 2:
                     trace.append(TraceStep(step=step, kind="guard", name="stagnation_breaker"))
                     break
+                raw_first_args = calls[0].arguments if calls else {}
+                if isinstance(raw_first_args, str):
+                    try:
+                        raw_first_args = json.loads(raw_first_args)
+                    except ValueError:
+                        raw_first_args = {}
+                explicit_hard_filter = isinstance(raw_first_args, dict) and any(
+                    raw_first_args.get(k) not in (None, "", [])
+                    for k in (
+                        "max_price_cny",
+                        "min_price_cny",
+                        "material",
+                        "brand",
+                        "color",
+                        "must_exclude",
+                    )
+                )
+                if (
+                    len(calls) == 1
+                    and calls[0].name == "search_catalog"
+                    and not grounded
+                    and last_search is not None
+                    and last_search.get("total_candidates") == 0
+                    and explicit_hard_filter
+                ):
+                    trace.append(TraceStep(step=step, kind="guard", name="zero_hit_short_circuit"))
+                    skip_wrap_up = True
+                    break
                 remaining = self.max_steps - step
                 if remaining == 2 and self.max_steps >= 3:
                     messages.append(
@@ -1052,7 +1105,7 @@ class ShoppingLeadAgent:
             trace.append(TraceStep(step=step, kind="guard", name="max_steps"))
 
         # Tool-free soft-landing wrap-up round (never leave answer=None when a guard stops the loop).
-        if self.locale == "zh" and answer is None and not pending_quote:
+        if self.locale == "zh" and answer is None and not pending_quote and not skip_wrap_up:
             status("thinking", "正在整理本轮核实结果并生成答复...")
             wrap_started = perf_counter()
             wrap_messages = [

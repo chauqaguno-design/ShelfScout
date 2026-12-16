@@ -152,8 +152,16 @@ _CONTRACTS = {
 
 class _SearchZh(BaseModel, extra="forbid", allow_inf_nan=False):
     query: str = ""
-    min_price_cny: float | None = Field(default=None, ge=0)
-    max_price_cny: float | None = Field(default=None, ge=0)
+    min_price_cny: float | None = Field(
+        default=None,
+        ge=0,
+        description="价格下限（人民币元）。仅当用户明确提出最低价要求时填写；未提时留空（null）。",
+    )
+    max_price_cny: float | None = Field(
+        default=None,
+        ge=0,
+        description="价格上限（人民币元）。仅当用户明确提出预算上限时填写；用户未提预算时必须留空（null），严禁自行臆造上限。",
+    )
     must_include: list[str] = Field(default_factory=list)
     must_exclude: list[str] = Field(
         default_factory=list,

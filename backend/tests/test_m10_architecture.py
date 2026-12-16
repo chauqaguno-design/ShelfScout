@@ -1150,3 +1150,88 @@ def test_deepseek_client_pooled_config_defaults():
     assert client.default_max_tokens == 2048
     assert client.client.max_retries == 2
     assert float(client.client.timeout) == 45.0
+
+
+def test_zero_hit_short_circuit_blocks_unauth_research_but_allows_typo_rewrite(zh_db):
+    conn, _ = zh_db
+    # 1) Single-field relaxable 0-hit (budget too low) -> short-circuits on step 1 with relaxation options
+    llm_guard1 = ScriptedLLM(
+        [_tc("search_catalog", query="菜刀", category="菜刀", max_price_cny=10)],
+        [_tc("search_catalog", query="菜刀", max_price_cny=500)],
+        '{"reply":"不应走到这里","product_asins":["d1000000000000001"]}',
+    )
+    res1 = ShoppingLeadAgent(conn, llm_guard1, category_skus=True).run_turn(
+        "s-zh-short-1", "找 10 元以内的菜刀，先别替我改条件"
+    )
+    assert len(llm_guard1.calls) == 1
+    assert any(t.kind == "guard" and t.name == "zero_hit_short_circuit" for t in res1.trace)
+    assert not res1.products and res1.ask_attribute == "relaxation" and len(res1.suggestions) >= 1
+
+    # 2) Double impossible hard filters (¥10 + pure silk knife -> empty single-field relaxation_options)
+    #    STILL short-circuits cleanly on step 1 without letting model sneak in a relaxed search!
+    llm_guard2 = ScriptedLLM(
+        [_tc("search_catalog", query="菜刀", category="菜刀", material="纯真丝", max_price_cny=10)],
+        [_tc("search_catalog", query="菜刀", max_price_cny=500)],
+    )
+    res2 = ShoppingLeadAgent(conn, llm_guard2, category_skus=True).run_turn(
+        "s-zh-short-2", "找 10 元以内的纯真丝菜刀，先别替我改条件"
+    )
+    assert len(llm_guard2.calls) == 1
+    assert any(t.kind == "guard" and t.name == "zero_hit_short_circuit" for t in res2.trace)
+    assert not res2.products and "单独放宽一项也没有" in res2.reply
+
+    # 3) Pure typo with NO explicit hard filter & empty relaxation_options -> still allowed to rewrite!
+    llm_typo = ScriptedLLM(
+        [_tc("search_catalog", query="火星量子超导飞船")],
+        [_tc("search_catalog", query="不锈钢菜刀")],
+        json.dumps(
+            {"reply": "已改搜找到十八子作菜刀（¥196.00）。", "product_asins": ["d1000000000000001"]},
+            ensure_ascii=False,
+        ),
+    )
+    res_typo = ShoppingLeadAgent(conn, llm_typo, category_skus=True).run_turn(
+        "s-zh-typo", "找火星量子超导飞船，不对，其实是菜刀"
+    )
+    assert not any(t.name == "zero_hit_short_circuit" for t in res_typo.trace)
+    assert [p.parent_asin for p in res_typo.products] == ["d1000000000000001"]
+
+
+def test_bundle_math_retry_enforces_estimate_bundle_after_planning_skill(zh_db):
+    conn, _ = zh_db
+    llm = ScriptedLLM(
+        [ToolCall("c_skill", "load_skill", {"name": "planning-goals"})],
+        [
+            _tc("search_catalog", query="不锈钢菜刀"),
+            _tc("search_catalog", query="保温杯"),
+        ],
+        # Model tries to skip estimate_bundle and do mental math!
+        json.dumps(
+            {
+                "reply": "两件凑单总共约 ¥364，用满300减40券后 ¥324。",
+                "product_asins": ["d1000000000000001", "d1000000000000002"],
+            },
+            ensure_ascii=False,
+        ),
+        # Triggered 1-shot bundle_math_retry -> model calls estimate_bundle cleanly!
+        [
+            _tc(
+                "estimate_bundle",
+                parent_asins=["d1000000000000001", "d1000000000000002"],
+                budget_cny=350,
+            )
+        ],
+        json.dumps(
+            {
+                "reply": "已精确试算组合 d1000000000000001 与 d1000000000000002，使用 SAVE40 券后实付 ¥324.00。",
+                "product_asins": ["d1000000000000001", "d1000000000000002"],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    res = ShoppingLeadAgent(conn, llm, category_skus=True).run_turn(
+        "s-bundle-retry", "帮我配一套菜刀和保温杯，总预算 350 元凑满 300 减 40"
+    )
+    assert any(t.kind == "guard" and t.name == "bundle_math_retry" for t in res.trace)
+    assert res.bundle_estimate is not None
+    assert res.bundle_estimate.final_price_cents == 32400
+    assert res.bundle_estimate.best_coupon_code == "SAVE40"
