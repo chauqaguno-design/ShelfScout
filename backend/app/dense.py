@@ -232,7 +232,7 @@ class DenseCatalogIndex:
             self.degraded_reason = f"index: {type(exc).__name__}: {exc}"
         return self
 
-    def search(self, vector, eligible_asins=None, limit=100):
+    def search(self, vector, eligible_asins=None, limit=100, *, min_score: float | None = None):
         mask = None
         if eligible_asins is not None:
             mask = np.zeros(len(self.ids), dtype=bool)
@@ -242,11 +242,22 @@ class DenseCatalogIndex:
         if mask is not None and mask.sum() < len(mask) // 10:
             subset = np.flatnonzero(mask)
             scores = self.matrix[subset] @ vector
+            if min_score is not None:
+                keep = scores >= min_score
+                if not keep.any():
+                    return []
+                subset, scores = subset[keep], scores[keep]
             order = subset[np.argsort(-scores, kind="stable")[:limit]]
         else:
             scores = self.matrix @ vector
             if mask is not None:
                 scores[~mask] = -np.inf
                 limit = min(limit, int(mask.sum()))
-            order = np.argsort(-scores, kind="stable")[:limit]
+            if min_score is not None:
+                valid = np.flatnonzero(scores >= min_score)
+                if not len(valid):
+                    return []
+                order = valid[np.argsort(-scores[valid], kind="stable")[:limit]]
+            else:
+                order = np.argsort(-scores, kind="stable")[:limit]
         return [self.ids[i] for i in order]

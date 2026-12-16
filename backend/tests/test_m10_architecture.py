@@ -1152,35 +1152,74 @@ def test_deepseek_client_pooled_config_defaults():
     assert float(client.client.timeout) == 45.0
 
 
-def test_zero_hit_short_circuit_blocks_unauth_research_but_allows_typo_rewrite(zh_db):
+def test_pre_tool_relaxation_consent_blocks_unauth_relax_but_preserves_multi_intent_and_typos(zh_db):
     conn, _ = zh_db
-    # 1) Single-field relaxable 0-hit (budget too low) -> short-circuits on step 1 with relaxation options
+    # 1) Unauthorized single-field relaxation (raising max_price_cny from 10 -> 500) is blocked in PreToolUse
     llm_guard1 = ScriptedLLM(
         [_tc("search_catalog", query="菜刀", category="菜刀", max_price_cny=10)],
         [_tc("search_catalog", query="菜刀", max_price_cny=500)],
-        '{"reply":"不应走到这里","product_asins":["d1000000000000001"]}',
+        '{"reply":"10元以内没有找到菜刀，请确认是否放宽预算。","product_asins":[]}',
     )
     res1 = ShoppingLeadAgent(conn, llm_guard1, category_skus=True).run_turn(
-        "s-zh-short-1", "找 10 元以内的菜刀，先别替我改条件"
+        "s-zh-relax-1", "找 10 元以内的菜刀，先别替我改条件"
     )
-    assert len(llm_guard1.calls) == 1
-    assert any(t.kind == "guard" and t.name == "zero_hit_short_circuit" for t in res1.trace)
+    assert any(t.kind == "guard" and t.name == "relaxation_consent" for t in res1.trace)
     assert not res1.products and res1.ask_attribute == "relaxation" and len(res1.suggestions) >= 1
 
-    # 2) Double impossible hard filters (¥10 + pure silk knife -> empty single-field relaxation_options)
-    #    STILL short-circuits cleanly on step 1 without letting model sneak in a relaxed search!
+    # 2) Double impossible hard filters (¥10 + pure silk knife) -> dropping material is also blocked
     llm_guard2 = ScriptedLLM(
         [_tc("search_catalog", query="菜刀", category="菜刀", material="纯真丝", max_price_cny=10)],
-        [_tc("search_catalog", query="菜刀", max_price_cny=500)],
+        [_tc("search_catalog", query="菜刀", max_price_cny=10)],
+        '{"reply":"10元以内纯真丝菜刀没有命中。","product_asins":[]}',
     )
     res2 = ShoppingLeadAgent(conn, llm_guard2, category_skus=True).run_turn(
-        "s-zh-short-2", "找 10 元以内的纯真丝菜刀，先别替我改条件"
+        "s-zh-relax-2", "找 10 元以内的纯真丝菜刀，先别替我改条件"
     )
-    assert len(llm_guard2.calls) == 1
-    assert any(t.kind == "guard" and t.name == "zero_hit_short_circuit" for t in res2.trace)
+    assert any(t.kind == "guard" and t.name == "relaxation_consent" for t in res2.trace)
     assert not res2.products and "单独放宽一项也没有" in res2.reply
 
-    # 3) Pure typo with NO explicit hard filter & empty relaxation_options -> still allowed to rewrite!
+    # 3) Multi-intent turn: 0-hit hard search does NOT kill the loop, so unrelated category search still runs!
+    llm_multi = ScriptedLLM(
+        [_tc("search_catalog", query="菜刀", category="菜刀", max_price_cny=10)],
+        [_tc("search_catalog", query="保温杯", category="保温杯", max_price_cny=200)],
+        json.dumps(
+            {
+                "reply": "10元以内没有菜刀；另外为您找到膳魔师保温杯（¥168.00）。",
+                "product_asins": ["d1000000000000002"],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    res_multi = ShoppingLeadAgent(conn, llm_multi, category_skus=True).run_turn(
+        "s-zh-multi", "找 10 元以内菜刀，顺便帮我找 200 元以内保温杯"
+    )
+    assert not any(t.name == "relaxation_consent" for t in res_multi.trace)
+    assert [p.parent_asin for p in res_multi.products] == ["d1000000000000002"]
+
+    # 4) Multi-intent turn with non-search tool: 0-hit search + get_my_orders still returns order item
+    #    without _finish clobbering the reply with _zero_reply!
+    skus = checkout.ensure_skus_for_product(conn, "d1000000000000005", category_aware=True)
+    q = checkout.create_quote_snapshot(conn, "s-ord-prev", sku_id=skus[0].sku_id, quantity=1, user_id="u_multi")
+    assert checkout.confirm_order(conn, "s-ord-prev", q.quote_id, "idem-multi-1", user_id="u_multi").ok
+    llm_ord_multi = ScriptedLLM(
+        [_tc("search_catalog", query="菜刀", category="菜刀", max_price_cny=10)],
+        [_tc("get_my_orders", limit=5)],
+        json.dumps(
+            {
+                "reply": "10元以内没有菜刀；另外查到您之前买过纯豆浆粉（¥69.00）。",
+                "product_asins": ["d1000000000000005"],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    res_ord_multi = ShoppingLeadAgent(conn, llm_ord_multi, category_skus=True).run_turn(
+        "s-zh-ord-multi", "找 10 元以内菜刀，顺便查一下我之前的历史订单", user_id="u_multi"
+    )
+    assert not any(t.name == "relaxation_consent" for t in res_ord_multi.trace)
+    assert [p.parent_asin for p in res_ord_multi.products] == ["d1000000000000005"]
+    assert "纯豆浆粉" in res_ord_multi.reply
+
+    # 5) Pure typo with NO explicit hard filter -> still allowed to rewrite!
     llm_typo = ScriptedLLM(
         [_tc("search_catalog", query="火星量子超导飞船")],
         [_tc("search_catalog", query="不锈钢菜刀")],
@@ -1192,46 +1231,46 @@ def test_zero_hit_short_circuit_blocks_unauth_research_but_allows_typo_rewrite(z
     res_typo = ShoppingLeadAgent(conn, llm_typo, category_skus=True).run_turn(
         "s-zh-typo", "找火星量子超导飞船，不对，其实是菜刀"
     )
-    assert not any(t.name == "zero_hit_short_circuit" for t in res_typo.trace)
+    assert not any(t.name == "relaxation_consent" for t in res_typo.trace)
     assert [p.parent_asin for p in res_typo.products] == ["d1000000000000001"]
 
 
-def test_bundle_math_retry_enforces_estimate_bundle_after_planning_skill(zh_db):
+def test_clean_stop_hook_no_skill_hardcoding_and_deduplicated_stagnation(zh_db):
     conn, _ = zh_db
-    llm = ScriptedLLM(
+    # 1) Loading planning-goals and browsing 2 items without forcing estimate_bundle exits cleanly
+    #    (no hardcoded skill-specific Stop Hook bouncing the loop).
+    llm_browse = ScriptedLLM(
         [ToolCall("c_skill", "load_skill", {"name": "planning-goals"})],
         [
             _tc("search_catalog", query="不锈钢菜刀"),
             _tc("search_catalog", query="保温杯"),
         ],
-        # Model tries to skip estimate_bundle and do mental math!
         json.dumps(
             {
-                "reply": "两件凑单总共约 ¥364，用满300减40券后 ¥324。",
-                "product_asins": ["d1000000000000001", "d1000000000000002"],
-            },
-            ensure_ascii=False,
-        ),
-        # Triggered 1-shot bundle_math_retry -> model calls estimate_bundle cleanly!
-        [
-            _tc(
-                "estimate_bundle",
-                parent_asins=["d1000000000000001", "d1000000000000002"],
-                budget_cny=350,
-            )
-        ],
-        json.dumps(
-            {
-                "reply": "已精确试算组合 d1000000000000001 与 d1000000000000002，使用 SAVE40 券后实付 ¥324.00。",
+                "reply": "先为您找到十八子作菜刀（¥196.00）和膳魔师保温杯（¥168.00），需要凑单试算再告诉我。",
                 "product_asins": ["d1000000000000001", "d1000000000000002"],
             },
             ensure_ascii=False,
         ),
     )
-    res = ShoppingLeadAgent(conn, llm, category_skus=True).run_turn(
-        "s-bundle-retry", "帮我配一套菜刀和保温杯，总预算 350 元凑满 300 减 40"
+    res = ShoppingLeadAgent(conn, llm_browse, category_skus=True).run_turn(
+        "s-clean-stop", "我想规划厨房组合，先搜两款看看样子"
     )
-    assert any(t.kind == "guard" and t.name == "bundle_math_retry" for t in res.trace)
-    assert res.bundle_estimate is not None
-    assert res.bundle_estimate.final_price_cents == 32400
-    assert res.bundle_estimate.best_coupon_code == "SAVE40"
+    assert len(llm_browse.calls) == 3
+    assert not any(t.name == "bundle_math_retry" for t in res.trace)
+    assert len(res.products) == 2
+
+    # 2) Repeated identical ZH search triggers ONLY unified stagnation_breaker (no redundant duplicate_search)
+    llm_dup = ScriptedLLM(
+        [_tc("search_catalog", query="不锈钢菜刀")],
+        [_tc("search_catalog", query="不锈钢菜刀")],
+        [_tc("search_catalog", query="不锈钢菜刀")],
+        json.dumps(
+            {"reply": "推荐十八子作菜刀（¥196.00）。", "product_asins": ["d1000000000000001"]},
+            ensure_ascii=False,
+        ),
+    )
+    res_dup = ShoppingLeadAgent(conn, llm_dup, category_skus=True).run_turn("s-dedup", "挑菜刀")
+    guards = {t.name for t in res_dup.trace if t.kind == "guard"}
+    assert "stagnation_breaker" in guards
+    assert "duplicate_search" not in guards

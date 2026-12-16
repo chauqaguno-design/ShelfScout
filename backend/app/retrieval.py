@@ -38,7 +38,9 @@ _ZH_STOPWORDS = {
     "买个", "找", "找个", "挑", "一款", "一个", "一件", "一双", "一下", "以内", "以下",
     "左右", "预算", "人民币", "元", "块", "不要", "排除", "拒绝", "避开", "推荐", "什么",
     "比较", "对比", "好用", "不错", "适合", "用来", "用于", "或者", "还是", "以及",
+    "材质", "面料", "颜色", "品牌", "款式",
 }
+_ZH_DENSE_ZERO_LEXICAL_FLOOR = 0.52
 
 
 def _tokens(query: str) -> list[str]:
@@ -51,6 +53,21 @@ def _tokens(query: str) -> list[str]:
         return [f'"{word}"' for word in words]
     words = dict.fromkeys(re.findall(r"[^\W_]+", query.casefold()))
     return [f'"{word}"' for word in words]
+
+
+def _query_tokens(filters: SearchFilters) -> list[str]:
+    """Strip tokens already enforced by structured material/color/brand filters when subject words remain."""
+    tokens = _tokens(filters.query)
+    if not tokens:
+        return tokens
+    attr_tokens: set[str] = set()
+    for val in (filters.material, filters.color, filters.brand):
+        if val:
+            attr_tokens.update(_tokens(val))
+    if not attr_tokens:
+        return tokens
+    subject = [t for t in tokens if t not in attr_tokens]
+    return subject or tokens
 
 
 def rrf_fuse(ranked_lists: list[list[str]], k: int = 60) -> list[tuple[str, float]]:
@@ -215,10 +232,14 @@ def search_products(
     start = perf_counter()
     eligible, count = _eligible(conn, filters, rejected, price_col=price_col)
     times["filter_ms"] = (perf_counter() - start) * 1000
-    tokens = _tokens(filters.query)
+    tokens = _query_tokens(filters)
     strict, broad, semantic = [], [], []
     mode = "fts_only"
     reason = None
+    if count and channels != "dense":
+        start = perf_counter()
+        strict, broad = _lexical(conn, tokens, eligible, or_only=channels == "bm25")
+        times["fts_ms"] = (perf_counter() - start) * 1000
     if count and tokens and channels in ("hybrid", "dense"):
         if dense_ranks is not None:
             if eligible is None:
@@ -229,25 +250,34 @@ def search_products(
         elif retriever.degraded_reason:
             reason = retriever.degraded_reason
         else:
+            zero_lexical_zh = locale == "zh" and channels != "dense" and not strict and not broad
+            dense_text = (
+                " ".join(t.strip('"') for t in tokens) if zero_lexical_zh else filters.query
+            )
+            min_score = _ZH_DENSE_ZERO_LEXICAL_FLOOR if zero_lexical_zh else None
             stage = "embed_ms"
             start = perf_counter()
             try:
-                vector = retriever.embedder.encode([filters.query])[0]
+                vector = retriever.embedder.encode([dense_text])[0]
                 if not np.isfinite(vector).all():
                     raise ValueError("non-finite query vector")
                 times[stage] = (perf_counter() - start) * 1000
                 start = perf_counter()
                 stage = "dense_ms"
-                ids = retriever.search(vector, eligible)
+                ids = (
+                    retriever.search(vector, eligible, min_score=min_score)
+                    if min_score is not None
+                    else retriever.search(vector, eligible)
+                )
                 semantic = [a for a in ids if eligible is None or a in eligible][:100]
                 if not semantic:
                     reason = "empty_dense_result"
             except Exception as exc:
                 reason = f"{stage}: {type(exc).__name__}: {exc}"
             times[stage] = (perf_counter() - start) * 1000
-    if count and (channels != "dense" or not semantic):
+    if count and channels == "dense" and not semantic:
         start = perf_counter()
-        strict, broad = _lexical(conn, tokens, eligible, or_only=channels == "bm25")
+        strict, broad = _lexical(conn, tokens, eligible, or_only=False)
         times["fts_ms"] = (perf_counter() - start) * 1000
     ranked = fuse(strict, broad, semantic, fusion_mode)
     if semantic:
@@ -349,7 +379,7 @@ def relax_constraints(
         eligible, count = _eligible(conn, relaxed, None, price_col=price_col)
         if not count:
             continue
-        ranked = rrf_fuse(_lexical(conn, _tokens(relaxed.query), eligible, limit=None))
+        ranked = rrf_fuse(_lexical(conn, _query_tokens(relaxed), eligible, limit=None))
         if ranked:
             options.append(
                 RelaxationOption(

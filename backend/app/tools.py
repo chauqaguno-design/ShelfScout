@@ -26,6 +26,7 @@ from app.db import (
     upsert_user_memory,
 )
 from app.fencing import CATALOG_FENCE
+from app.hooks import LoopHookState, pre_tool_hook
 from app.memory import (
     MemoryWriteRejected,
     match_memory_facts,
@@ -623,6 +624,7 @@ def execute_tool(
     reranker=None,
     storefront: LocalSQLiteStorefront | None = None,
     isolated_read: bool = False,
+    hook_state: LoopHookState | None = None,
 ) -> tuple[dict[str, Any], list[ProductRecord]]:
     # Identity is bound strictly by server context, never accepted from LLM arguments.
     if turn is not None:
@@ -639,11 +641,15 @@ def execute_tool(
         locale=locale,
     )
 
+    # ----- Unified PreToolUse Hooks (third-party isolation, provenance, relaxation consent) -----
+    if isinstance(args, dict):
+        pre = pre_tool_hook(name, args, turn=turn, hook_state=hook_state)
+        if pre.action in ("block", "short_circuit") and pre.payload is not None:
+            return pre.payload, []
+
     # ----- M10 Open 3-Category Memory Tools -----
     if name == "manage_user_memory":
         req_mem = _MemoryOpZh.model_validate(args)
-        if turn is not None and turn.shopping_for == "third_party":
-            return _held("third_party_isolation", "代购/送礼模式下严禁读写个人长期记忆")
         if req_mem.action == "retract":
             norm_key = normalize_memory_key(req_mem.key)
             changed = retract_user_memory(
@@ -687,8 +693,6 @@ def execute_tool(
 
     if name == "recall_memories":
         req_rec = _RecallMem.model_validate(args)
-        if turn is not None and turn.shopping_for == "third_party":
-            return {"items": [], "note": "代购模式下已挂起个人长期记忆"}, []
         with sf._read_conn(isolated=isolated_read) as rconn:
             all_facts = list_user_memories(rconn, user_id=user_id)
         hits = match_memory_facts(all_facts, req_rec.query)
@@ -715,12 +719,6 @@ def execute_tool(
         req_add = _CartAdd.model_validate(args)
         if not session_id:
             return {"error": "Missing session_id"}, []
-        if turn is not None and req_add.parent_asin not in turn.seen_products:
-            return _held(
-                "provenance",
-                f"商品 {req_add.parent_asin} 未在本会话检索结果或历史订单中核实。"
-                "请先调用 search_catalog、get_product_detail 或 get_my_orders 核实该商品后再加入清单。",
-            )
         product = sf.get_product(req_add.parent_asin)
         if product is None:
             return {"error": f"ASIN not found: {req_add.parent_asin}"}, []

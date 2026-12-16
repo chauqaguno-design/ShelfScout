@@ -16,7 +16,6 @@ from app.constraints import record_rejection, validate_candidate
 from app.context import (
     append_turn,
     compact_messages_if_needed,
-    compact_tool_payload,
     epoch_prefix,
     prepare_turn,
 )
@@ -39,6 +38,15 @@ from app.db import (
     upsert_user_memory,
 )
 from app.fencing import CATALOG_FENCE
+from app.hooks import (
+    LoopHookState,
+    check_price_grounding as _check_price_grounding,
+    format_post_tool_content as _tool_content,
+    post_step_hook,
+    pre_step_hook,
+    record_post_tool_state,
+    stop_hook,
+)
 from app.llm import LLMClient
 from app.memory import (
     explicit_changes,
@@ -90,10 +98,6 @@ _TOOL_STATUS = {
     "create_order_quote": "正在锁价生成报价快照...",
 }
 
-_FENCED_TOOLS = frozenset(
-    {"search_catalog", "get_product_detail", "get_my_orders", "list_skus_and_coupons", "get_cart"}
-)
-
 SYSTEM_PROMPT = (
     """你是寻架，中文购物助手。检索词、材质和偏好值用英文。只用最新状态，本轮明确要求 > 会话偏好 > 长期记忆。代购或送礼时禁用个人默认值，长期记忆不写入会话偏好。
 """
@@ -136,11 +140,6 @@ _COMPARE_PROMPT = (
 attributes 使用 details 原始键，各商品对齐相同的对比项。缺失价格、评分和规格统一写“商品详情未标注”。
 不得猜测。仅输出符合下列结构的中文 JSON："""
     + json.dumps(CompareReport.model_json_schema())
-)
-
-_PRICE_CLAIM_RE = re.compile(
-    r"(?:¥|￥)\s*(\d+(?:\.\d+)?)|"
-    r"(?:特价|现价|只要|仅需|到手价?|实付|标价|价格[为是]?|售价[为是]?)\s*(?:¥|￥)?\s*(\d+(?:\.\d+)?)\s*元?"
 )
 
 
@@ -230,21 +229,6 @@ def run_compare_subagent(
     return report, response.usage
 
 
-def _tool_content(payload: dict, name: str | None = None, *, locale: str = "en") -> str:
-    text = _json(payload)
-    if len(text) > 12000 and "relaxation_options" not in payload:
-        if compact := compact_tool_payload(name, payload):
-            text = compact
-        else:
-            ids = [
-                i["parent_asin"] for i in payload.get("items", [payload]) if "parent_asin" in i
-            ]
-            text = _json({"truncated": True, "parent_asins": ids, "preview": text[:5000]})
-    if locale == "zh" and name in _FENCED_TOOLS and "error" not in payload:
-        return CATALOG_FENCE.wrap_text(text)
-    return text
-
-
 def _final(content, grounded, trace, step):
     try:
         data = _parse(content, trace, step)
@@ -300,66 +284,6 @@ def _zero_reply(options, *, locale: str = "en") -> tuple[str, list[str]]:
     if choices:
         return "没有完全符合的商品。单独" + "，或".join(choices) + "。需要放宽哪一项？", quick
     return "没有查到完全符合的商品，单独放宽一项也没有可核实的结果。", []
-
-
-def _check_price_grounding(
-    reply: str,
-    products: list[ProductRecord],
-    grounded: dict[str, ProductRecord],
-    bundles: list[BundleEstimate],
-    cart: dict[str, Any] | None,
-    user_message: str,
-) -> tuple[bool, list[float]]:
-    """Detect fabricated CNY prices in free-text replies (e.g. injection-induced ¥1 claims)."""
-    if not reply or not products:
-        return True, []
-    allowed: set[float] = {100.0, 15.0, 300.0, 40.0, 600.0, 80.0}
-    for p in (*products, *grounded.values()):
-        if p.price_cny is not None:
-            allowed.add(float(p.price_cny))
-    for b in bundles:
-        for cents in (b.subtotal_cents, b.discount_cents, b.final_price_cents):
-            if cents > 0:
-                allowed.add(round(cents / 100.0, 2))
-        if b.amount_to_next_coupon_cents is not None and b.amount_to_next_coupon_cents > 0:
-            allowed.add(round(b.amount_to_next_coupon_cents / 100.0, 2))
-        if b.budget_usd is not None and b.budget_usd > 0:
-            allowed.add(float(b.budget_usd))
-    if cart:
-        for key in ("subtotal_cents", "discount_cents", "final_price_cents", "amount_to_next_coupon_cents"):
-            val_c = cart.get(key)
-            if val_c is not None and float(val_c) > 0:
-                allowed.add(round(float(val_c) / 100.0, 2))
-    for raw_num in re.findall(r"\d+(?:\.\d+)?", user_message or ""):
-        try:
-            num = float(raw_num)
-            if num > 0:
-                allowed.add(num)
-        except ValueError:
-            pass
-    # Also allow simple pairwise sums/differences of grounded product prices.
-    plist = [float(p.price_cny) for p in products if p.price_cny is not None]
-    if 2 <= len(plist) <= 4:
-        allowed.add(round(sum(plist), 2))
-        for i in range(len(plist)):
-            for j in range(i + 1, len(plist)):
-                diff = round(abs(plist[i] - plist[j]), 2)
-                if diff > 0:
-                    allowed.add(diff)
-
-    ungrounded: list[float] = []
-    for match in _PRICE_CLAIM_RE.finditer(reply):
-        raw = match.group(1) or match.group(2)
-        if not raw:
-            continue
-        try:
-            val = float(raw)
-        except ValueError:
-            continue
-        if any(abs(val - ref) <= (1.0 if ref >= 20.0 else 0.05) for ref in allowed):
-            continue
-        ungrounded.append(val)
-    return (not ungrounded), ungrounded
 
 
 def _finish(
@@ -465,17 +389,18 @@ def _finish(
 
     if last_search:
         payload = last_search
-        if not payload["total_candidates"]:
+        if not payload["total_candidates"] and not eligible:
             z_reply, z_opts = _zero_reply(payload["relaxation_options"], locale=locale)
             return dict(
                 reply=z_reply,
                 ask_attribute="relaxation" if z_opts else None,
                 suggestions=z_opts,
             )
-        latest = {i["parent_asin"] for i in payload["items"]}
-        # Preserve products explicitly added to cart / fetched from detail or orders alongside latest search.
-        keep = latest | {p.parent_asin for p in selected}
-        eligible = {i: p for i, p in eligible.items() if i in keep}
+        if payload["total_candidates"]:
+            latest = {i["parent_asin"] for i in payload["items"]}
+            # Preserve products explicitly added to cart / fetched from detail or orders alongside latest search.
+            keep = latest | {p.parent_asin for p in selected}
+            eligible = {i: p for i, p in eligible.items() if i in keep}
 
     if locale != "zh" and ledger.bundle_parts:
         return dict(reply="暂时无法核实符合全部条件的完整组合，尚未完成试算。")
@@ -528,6 +453,8 @@ def _finish(
         if "请先征得用户同意" in t.error:
             return True
         if t.name in ("manage_user_memory", "add_to_cart"):
+            return True
+        if t.name == "search_catalog" and "未经用户确认禁止擅自放宽" in t.error:
             return True
         return False
 
@@ -753,17 +680,16 @@ class ShoppingLeadAgent:
         report = pending_quote = last_search = answer = None
         bundles: list[BundleEstimate] = []
         loaded: set[str] = set()
-        repeated = 0
-        previous_search = None
-        grounding_retried = False
-        bundle_math_retried = False
-        skip_wrap_up = False
         consent_block: tuple[str, list[str]] | None = None
-        stagnant_steps = 0
-        previous_sig = None
         cart_updated = False
         latest_cart = cart_snapshot
-        cumulative_prompt_tokens = 0
+        hook_state = LoopHookState(
+            locale=self.locale,
+            max_steps=self.max_steps,
+            wall_clock_budget_s=self.wall_clock_budget_s,
+            max_prompt_tokens=self.max_prompt_tokens,
+            start_ts=start,
+        )
 
         def status(stage, message, **extra):
             if on_event:
@@ -820,6 +746,7 @@ class ShoppingLeadAgent:
                     event=ev,
                     storefront=self.storefront,
                     isolated_read=isolated_read,
+                    hook_state=hook_state,
                 )
             except Exception as exc:
                 clean_err, _ = CATALOG_FENCE.sanitize_text(str(exc), max_chars=200)
@@ -829,19 +756,14 @@ class ShoppingLeadAgent:
             return ev, payload, found_list, before_l
 
         while step < self.max_steps:
-            if step > 0 and (
-                (perf_counter() - start) >= self.wall_clock_budget_s
-                or cumulative_prompt_tokens >= self.max_prompt_tokens
-            ):
+            pre_step = pre_step_hook(hook_state, step=step, now=perf_counter())
+            if pre_step.action == "break":
                 trace.append(
                     TraceStep(
                         step=step,
                         kind="guard",
-                        name="resource_budget",
-                        summary=(
-                            f"elapsed={perf_counter() - start:.1f}s "
-                            f"prompt_tokens={cumulative_prompt_tokens}"
-                        ),
+                        name=pre_step.guard_name,
+                        summary=pre_step.summary,
                     )
                 )
                 break
@@ -857,7 +779,7 @@ class ShoppingLeadAgent:
                 )
             response = self.llm.chat(messages.copy(), tools=schemas)
             if response.usage:
-                cumulative_prompt_tokens += response.usage.prompt_tokens
+                hook_state.cumulative_prompt_tokens += response.usage.prompt_tokens
             calls = response.tool_calls
             trace.append(
                 TraceStep(
@@ -870,62 +792,22 @@ class ShoppingLeadAgent:
                 )
             )
             if not calls:
-                if self.locale == "zh" and not grounding_retried and step < self.max_steps:
-                    needs_grounding = False
-                    try:
-                        parsed = _parse(response.content)
-                    except ValueError:
-                        parsed = None
-                    if isinstance(parsed, dict):
-                        out_ids = parsed.get("product_asins")
-                        if isinstance(out_ids, list) and any(
-                            isinstance(pid, str) and pid not in grounded for pid in out_ids
-                        ):
-                            needs_grounding = True
-                        elif (
-                            not grounded
-                            and not last_search
-                            and isinstance(parsed.get("reply"), str)
-                            and not any(t.name == "get_product_detail" and t.error for t in trace)
-                            and re.search(r"(?<![a-f0-9])d[a-f0-9]{15,19}(?![a-f0-9])", parsed["reply"])
-                        ):
-                            needs_grounding = True
-                    if needs_grounding:
-                        grounding_retried = True
-                        trace.append(TraceStep(step=step, kind="guard", name="grounding_retry"))
-                        messages.append(response.as_message())
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "系统核验：你输出的 product_asins 或商品编号未在本轮通过工具核实。"
-                                    "请立即调用 search_catalog、get_product_detail 或 get_my_orders 核实后再输出最终 JSON。"
-                                ),
-                            }
-                        )
-                        continue
-                if (
-                    self.locale == "zh"
-                    and "planning-goals" in loaded
-                    and not bundles
-                    and not cart_updated
-                    and len(grounded) >= 2
-                    and not bundle_math_retried
-                    and step < self.max_steps
-                ):
-                    bundle_math_retried = True
-                    trace.append(TraceStep(step=step, kind="guard", name="bundle_math_retry"))
+                try:
+                    parsed = _parse(response.content)
+                except ValueError:
+                    parsed = None
+                stop_dec = stop_hook(
+                    hook_state,
+                    step=step,
+                    parsed_reply=parsed if isinstance(parsed, dict) else None,
+                    grounded=grounded,
+                    has_last_search=bool(last_search),
+                    has_detail_error=any(t.name == "get_product_detail" and t.error for t in trace),
+                )
+                if stop_dec.action == "retry":
+                    trace.append(TraceStep(step=step, kind="guard", name=stop_dec.guard_name))
                     messages.append(response.as_message())
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "系统核验：本轮已加载多品类凑单规划技能并查到多件候选商品，但尚未调用 "
-                                "estimate_bundle 精确试算组合总价与满减优惠。请立即调用 estimate_bundle "
-                                "核实券后金额后再输出最终 JSON。"
-                            ),
-                        }
-                    )
+                    messages.append({"role": "user", "content": stop_dec.feedback})
                     continue
                 answer = response.content
                 break
@@ -987,6 +869,17 @@ class ShoppingLeadAgent:
                         else [],
                     )
 
+                if payload.get("status") == "blocked" and (gate := payload.get("gate")):
+                    trace.append(
+                        TraceStep(
+                            step=step,
+                            kind="guard",
+                            name=str(gate),
+                            summary=str(payload.get("error") or "")[:200],
+                        )
+                    )
+                record_post_tool_state(call.name, call.arguments, payload, hook_state)
+
                 for p in found:
                     grounded[p.parent_asin] = p
                     turn.seen_products.add(p.parent_asin)
@@ -1044,68 +937,25 @@ class ShoppingLeadAgent:
                     {"role": "tool", "tool_call_id": call.id, "content": tool_contents[call_idx]}
                 )
 
-            same = (
-                len(calls) == 1
-                and last_event is not None
-                and last_event.cache_hit
-                and last_event.effective_filters == previous_search
+            post_step = post_step_hook(
+                hook_state,
+                step=step,
+                call_count=len(calls),
+                last_cache_hit=bool(last_event and last_event.cache_hit),
+                last_effective_filters=last_event.effective_filters if last_event else None,
+                step_errors=step_errors,
+                step_sig=tuple(step_sig),
             )
-            repeated = repeated + 1 if same else 0
-            previous_search = last_event.effective_filters if last_event else None
-            if repeated >= 2:
-                trace.append(TraceStep(step=step, kind="guard", name="duplicate_search"))
+            if post_step.action == "break":
+                trace.append(TraceStep(step=step, kind="guard", name=post_step.guard_name))
                 break
-            if self.locale == "zh":
-                sig = tuple(step_sig)
-                stagnant = (bool(step_errors) and all(step_errors)) or (sig == previous_sig)
-                stagnant_steps = stagnant_steps + 1 if stagnant else 0
-                previous_sig = sig
-                if stagnant_steps >= 2:
-                    trace.append(TraceStep(step=step, kind="guard", name="stagnation_breaker"))
-                    break
-                raw_first_args = calls[0].arguments if calls else {}
-                if isinstance(raw_first_args, str):
-                    try:
-                        raw_first_args = json.loads(raw_first_args)
-                    except ValueError:
-                        raw_first_args = {}
-                explicit_hard_filter = isinstance(raw_first_args, dict) and any(
-                    raw_first_args.get(k) not in (None, "", [])
-                    for k in (
-                        "max_price_cny",
-                        "min_price_cny",
-                        "material",
-                        "brand",
-                        "color",
-                        "must_exclude",
-                    )
-                )
-                if (
-                    len(calls) == 1
-                    and calls[0].name == "search_catalog"
-                    and not grounded
-                    and last_search is not None
-                    and last_search.get("total_candidates") == 0
-                    and explicit_hard_filter
-                ):
-                    trace.append(TraceStep(step=step, kind="guard", name="zero_hit_short_circuit"))
-                    skip_wrap_up = True
-                    break
-                remaining = self.max_steps - step
-                if remaining == 2 and self.max_steps >= 3:
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "系统提示：本轮仅剩最后 2 次工具调用预算，请尽快完成必要试算或直接输出最终 JSON 答复。"
-                            ),
-                        }
-                    )
+            if post_step.feedback:
+                messages.append({"role": "user", "content": post_step.feedback})
         else:
             trace.append(TraceStep(step=step, kind="guard", name="max_steps"))
 
         # Tool-free soft-landing wrap-up round (never leave answer=None when a guard stops the loop).
-        if self.locale == "zh" and answer is None and not pending_quote and not skip_wrap_up:
+        if self.locale == "zh" and answer is None and not pending_quote:
             status("thinking", "正在整理本轮核实结果并生成答复...")
             wrap_started = perf_counter()
             wrap_messages = [
