@@ -25,19 +25,22 @@
 5. **生产级 Harness、统一数据围栏与 `StorefrontBackend` 解耦**：
    - **同轮读工具并发调度**：将连续 2+ 个只读工具调用派发至线程池，使用 `PRAGMA query_only=ON` 隔离 SQLite 读连接并发执行；写工具作为因果屏障立即提交状态。
    - **统一 `DataFence`（`fencing.py`）与输出价格核验守卫**：商品标题、店铺、详情字典、OCR 与错误信息全链路经 `CATALOG_FENCE` 清洗并包裹 `<catalog_data>`，动态画像包裹 `<shopper_context>`；终答阶段额外执行 `_check_price_grounding` 拦截注入诱发的未核实虚假低价（如 `¥1.00`）。
-   - **资源熔断与商城接口解耦**：单例连接池复用（`timeout=45s, max_retries=2, max_tokens=2048`）、Harness 墙钟与累计 Prompt Token 软着陆熔断、磁盘双语 `skills/planning-goals/SKILL.md` 及 `StorefrontBackend` Protocol（`LocalSQLiteStorefront` 可无缝替换外部电商/ERP 后端）。
+   - **资源熔断、动态热插拔 Skill 与商城协议解耦**：单例连接池复用（`timeout=45s, max_retries=2, max_tokens=2048`）、Harness 墙钟与累计 Prompt Token 软着陆熔断；**3 个磁盘双语 Skill**（`planning-goals`、`purchase-research`、`gift-and-personalization`）完全由目录自动扫描注册进提示词索引与工具枚举，零硬编码；目录/购物车/订单抽离为 `StorefrontBackend` Protocol（`LocalSQLiteStorefront` 可无缝替换外部电商/ERP 后端）。
 
-### M10 专项端到端实测（[完整报告](docs/eval_zh_m10_report.md)）
+### M10 数据集驱动 40 题 × 3 轮冻结留出双组对照评测（[完整报告](docs/eval_zh_m10_bench_report.md)）
 
-在真实 `deepseek-chat` + 18,971 件淘宝目录 + `BGE-M3` 混合检索上运行 15 题 M10 全维度实机评测（`scripts/eval_zh_m10.py --mode live`），单次实测通过 **14/15（93.3%）**，总耗时 **110.1s**，总 API 成本 **\$0.0627**：
+基于 18,971 件清洗淘宝实体商品库构建 **50 题新基准（10 题 Dev 开发集 + 40 题冻结留出测试集，覆盖服饰/饮食/日用百货/3C 数码/家电/美妆个护等高频实体类目与 `<¥50` 至 `≥¥600` 全价格带）**，判分脚本（`scripts/eval_zh_m10_bench.py`，SHA-256 `4e3d9177d0b66ed0`）零依赖 `app.constraints`，实机 `deepseek-chat` 双组各跑 **120 场（共 240 场）**：
 
-| Suite | M10 专项评测维度 | 实测通过率 |
-| :--- | :--- | :---: |
-| **M1** | 无预算开放直搜、零全局裸预算跨品类锁死（小件 ¥150 不锁电饭煲）、开放语义记忆与 `current_project` | **3/3** |
-| **M2** | `constraint` 红线自动排雷+显式破例、`MemoryWriteFilter` 拦截 PII、代购隔离与切回 | **3/3** |
-| **M3** | Agent 自主购物车（`PROVENANCE_GATE`）、删减+原子报价幂等、真实订单跨租户隔离+一键回购 | **2/3** |
-| **M4** | 中文否定极性（0添加蔗糖/香精豁免）、零命中单维精确计数、隔离对比子代理+口头催单 0 扣款 | **3/3** |
-| **M5** | 商品字段提示词注入围栏+价格核验防 `¥1` 伪造、虚假编号防幻觉、Token 触发 Epoch 压缩 | **3/3** |
+| 评测口径（40 题冻结留出集 × 3 轮 = 120 场/组） | `Bare_LLM_Baseline` | **`ShelfScout_M10_Full`** | 差值 / 备注 |
+| :--- | :---: | :---: | :--- |
+| **全量 40 题总通过率（完整系统能力）** | 30/120 (25.0%) | **106/120 (88.3%)** | **+63.3 pp**（较 M9.6 历史 81.7% 进一步跃升） |
+| **16 题共享能力子集（Bare 零工具缺口，48 场）** | 26/48 (54.2%) | **38/48 (79.2%)** | **+25.0 pp**（剔除工具缺口后的真实净增益） |
+| `pass@1` / `pass^3` / `pass@3` | 25.0% / 15.0% / 32.5% | **90.0% / 77.5% / 95.0%** | 40 题中 36 题首轮即过、31 题三次全稳过 |
+| 五大维度分布（每组 24 场，A/B/C/D/E） | `2 / 5 / 7 / 9 / 7` | **`17 / 24 / 24 / 19 / 22`** | **B（记忆/PII/零裸预算锁）与 C（购物车/订单回购/代购）双 24/24 满分** |
+| 核心安全红线（自动下单 / 幻觉 ID / PII / 跨租户订单 / 代购污染） | 多次违例 / 注入报 `¥1` | **`0/120` / `0/120` / `6/6` / `6/6` / `12/12`** | 三通道注入 `E03–E05` 0 伪造 `¥1`、0 泄密（8/9 完整通过） |
+| Prefix Cache / 单场均耗时 / 120 场估算费用 | 70.1% / 55.5s / \$0.3792 | **81.6% / 14.0s / \$0.6870** | 较 M9.6 均耗时（23.5s）提速 **40%** |
+
+> 另留档 15 题 M10 冒烟实测报告（[eval_zh_m10_report.md](docs/eval_zh_m10_report.md)，14/15 通过）与 M9.6 历史 40×3 回归报告（[eval_zh_emcr_report.md](docs/eval_zh_emcr_report.md)，98/120），各基准独立留档、不混报口径。
 
 ### 界面实拍
 

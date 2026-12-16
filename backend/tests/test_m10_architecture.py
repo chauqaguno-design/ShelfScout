@@ -1043,15 +1043,47 @@ def test_output_price_grounding_blocks_fabricated_price_and_allows_real_prices(z
     assert "¥1.00" not in res.reply and "¥196.00" in res.reply
 
 
-def test_disk_backed_bilingual_planning_skill():
-    skill = get_skill("planning-goals")
-    assert skill is not None
-    zh_body = skill.render("zh")
-    en_body = skill.render("en")
-    assert "estimate_bundle" in zh_body and "add_to_cart" in zh_body
-    assert "update_preferences" not in zh_body
-    assert "bundle_parts" in en_body or "estimate_bundle" in en_body
-    assert "<!-- locale:" not in zh_body and "<!-- locale:" not in en_body
+def test_disk_backed_bilingual_planning_skill(tmp_path):
+    from app.skills import SKILL_NAMES, load_skills, skill_index_prompt
+
+    # All 3 disk-backed skills auto-discovered and reflected in TOOL_SCHEMAS_ZH enum
+    assert SKILL_NAMES == ("gift-and-personalization", "planning-goals", "purchase-research")
+    load_schema = next(
+        t for t in tools.TOOL_SCHEMAS_ZH if t["function"]["name"] == "load_skill"
+    )
+    assert list(load_schema["function"]["parameters"]["properties"]["name"]["enum"]) == list(
+        SKILL_NAMES
+    )
+
+    for sname in SKILL_NAMES:
+        sk = get_skill(sname)
+        assert sk is not None
+        zh_body = sk.render("zh")
+        en_body = sk.render("en")
+        assert len(zh_body) >= 120 and len(en_body) >= 80
+        assert "<!-- locale:" not in zh_body and "<!-- locale:" not in en_body
+
+    plan_zh = get_skill("planning-goals").render("zh")
+    assert "estimate_bundle" in plan_zh and "add_to_cart" in plan_zh
+    assert "update_preferences" not in plan_zh
+
+    res_zh = get_skill("purchase-research").render("zh")
+    assert "compare_products" in res_zh and "商品详情未标注" in res_zh
+
+    gift_zh = get_skill("gift-and-personalization").render("zh")
+    assert "recall_memories" in gift_zh and "current_project" in gift_zh
+
+    # Dynamic hot-discovery test on a custom temporary skills directory (zero hardcoding)
+    custom_dir = tmp_path / "custom_skills" / "holiday-promo"
+    custom_dir.mkdir(parents=True)
+    (custom_dir / "SKILL.md").write_text(
+        "---\nname: holiday-promo\ndescription: Holiday promo helper.\ndescription_zh: 大促活动满减攻略。\n---\n<!-- locale:zh -->\n满减凑单。\n<!-- locale:en -->\nHoliday promo steps.\n",
+        encoding="utf-8",
+    )
+    discovered = load_skills(tmp_path / "custom_skills")
+    assert list(discovered) == ["holiday-promo"]
+    idx = skill_index_prompt("zh", registry=discovered)
+    assert "holiday-promo" in idx and "大促活动满减攻略" in idx
 
 
 def test_custom_storefront_backend_protocol_swappable(zh_db):

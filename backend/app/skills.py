@@ -1,4 +1,4 @@
-"""Read the local skill index without exposing playbooks in the static prompt."""
+"""Dynamic disk-backed skill discovery and bilingual progressive disclosure."""
 
 from __future__ import annotations
 
@@ -12,12 +12,18 @@ class Skill:
     name: str
     description: str
     body: str
+    description_zh: str | None = None
     body_zh: str | None = None
 
     def render(self, locale: str = "en") -> str:
         if locale == "zh" and self.body_zh:
             return self.body_zh
         return self.body
+
+    def summary(self, locale: str = "zh") -> str:
+        if locale == "zh" and self.description_zh:
+            return self.description_zh
+        return self.description
 
 
 def _split_locale_sections(raw_body: str) -> tuple[str, str | None]:
@@ -35,18 +41,35 @@ def _read_skill(path: Path) -> Skill:
     if not lines or lines[0] != "---":
         raise ValueError(f"Missing skill frontmatter: {path}")
     end = lines.index("---", 1)
-    fields = {}
+    fields: dict[str, str] = {}
     for line in lines[1:end]:
+        if ":" not in line:
+            continue
         key, value = line.split(":", 1)
         fields[key.strip()] = value.strip()
-    if fields["name"] != path.parent.name:
+    if fields.get("name") != path.parent.name:
         raise ValueError(f"Skill name does not match directory: {path}")
-    body_en, body_zh = _split_locale_sections("\n".join(lines[end + 1:]))
-    return Skill(fields["name"], fields["description"], body_en, body_zh)
+    body_en, body_zh = _split_locale_sections("\n".join(lines[end + 1 :]))
+    return Skill(
+        name=fields["name"],
+        description=fields["description"],
+        body=body_en,
+        description_zh=fields.get("description_zh"),
+        body_zh=body_zh,
+    )
+
+
+def load_skills(root: Path | None = None) -> dict[str, Skill]:
+    """Discover all valid `*/SKILL.md` bundles under `root` dynamically."""
+    base = root or (Path(__file__).parent / "skills")
+    if not base.exists():
+        return {}
+    discovered = [_read_skill(p) for p in sorted(base.glob("*/SKILL.md"))]
+    return {s.name: s for s in discovered}
 
 
 _ROOT = Path(__file__).parent / "skills"
-SKILLS = {s.name: s for s in map(_read_skill, sorted(_ROOT.glob("*/SKILL.md")))}
+SKILLS = load_skills(_ROOT)
 SKILL_NAMES = tuple(sorted(SKILLS))
 
 
@@ -54,9 +77,14 @@ def get_skill(name: str) -> Skill | None:
     return SKILLS.get(name)
 
 
-def skill_index_prompt() -> str:
-    return (
-        "多品类搭配共用预算或凑满减时，先调用 load_skill 加载 planning-goals。\n"
-        "需要多指标深入研究并权衡取舍时，先调用 load_skill 加载 purchase-research。\n"
+def skill_index_prompt(locale: str = "zh", *, registry: dict[str, Skill] | None = None) -> str:
+    """Dynamically render the compact on-disk skill index without embedding playbooks."""
+    source = SKILLS if registry is None else registry
+    lines = [
+        f"- 调用 load_skill(\"{s.name}\")：{s.summary(locale)}"
+        for _, s in sorted(source.items())
+    ]
+    lines.append(
         "普通单品检索、简单问答和常规报价直接调用现有工具，不要调用 load_skill；同一轮已加载技能不重复加载。"
     )
+    return "\n".join(lines)

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.constraints import canonical_term, normalize, record_rejection, validate_candidate
 from app.db import (
@@ -48,7 +48,7 @@ from app.schemas import (
     SearchFilters,
     TraceStep,
 )
-from app.skills import get_skill
+from app.skills import SKILL_NAMES, get_skill
 from app.storefront import LocalSQLiteStorefront
 
 MISSING = "商品详情未标注"
@@ -107,7 +107,17 @@ class _Quote(BaseModel, extra="forbid"):
 
 
 class _LoadSkill(BaseModel, extra="forbid"):
-    name: Literal["planning-goals", "purchase-research"]
+    name: str = Field(
+        description="按需加载的磁盘技能名称",
+        json_schema_extra={"enum": list(SKILL_NAMES)},
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _validate_skill_name(cls, value: str) -> str:
+        if value not in SKILL_NAMES:
+            raise ValueError(f"Unknown skill: {value}")
+        return value
 
 
 class _Bundle(BaseModel, extra="forbid", allow_inf_nan=False):

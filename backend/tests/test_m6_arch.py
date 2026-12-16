@@ -29,8 +29,8 @@ def conn(tmp_path):
 
 
 def test_skill_index_and_disclosure(conn):
-    assert skills.SKILL_NAMES == ("planning-goals", "purchase-research")
-    assert len(skills.skill_index_prompt().splitlines()) == 3
+    assert skills.SKILL_NAMES == ("gift-and-personalization", "planning-goals", "purchase-research")
+    assert len(skills.skill_index_prompt().splitlines()) == len(skills.SKILL_NAMES) + 1
     skill = skills.get_skill("planning-goals")
     assert skill.description.startswith("Multi-item") and "estimate_bundle" in skill.body
     assert "compare_products" in skills.get_skill("purchase-research").body

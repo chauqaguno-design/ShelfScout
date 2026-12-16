@@ -1,6 +1,7 @@
 ---
 name: planning-goals
 description: Multi-item scenario shopping under shared total budget or coupon thresholds (e.g. outfit/kitchen/camping kit + full-reduction coupons).
+description_zh: 多品类场景组合搭配、共用总预算拆分、凑满减券与批量加购规划（普通单品检索无需加载）。
 ---
 <!-- locale:zh -->
 1. 把场景拆成 2–4 个不同品类的子检索，在同一轮内**并行调用多个 `search_catalog`**（建议 `top_k=8` 覆盖不同价位方便凑单），把排除词传入各次检索的 `must_exclude`；无需也不要调用任何旧偏好账本工具。
