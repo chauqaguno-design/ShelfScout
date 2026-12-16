@@ -5,8 +5,14 @@ from dataclasses import dataclass, field
 
 from app.constraints import canonical_term, category_words, has_cjk, normalize
 from app.db import DEFAULT_USER_ID, detect_catalog_locale, list_user_memories
-from app.memory import _COLORS, _MATERIALS, explicit_exclusions, strip_invisible
-from app.schemas import PreferenceLedger, SearchFilters
+from app.memory import (
+    _COLORS,
+    _MATERIALS,
+    explicit_exclusions,
+    long_term_exclude_terms,
+    strip_invisible,
+)
+from app.schemas import MemoryFact, PreferenceLedger, SearchFilters
 
 LIMITS = ("max_price_usd", "min_price_usd", "min_rating")
 _BUDGET = "typical_max_budget_usd"
@@ -35,20 +41,48 @@ _HARD_KEY_ALIASES = {
 class TurnContext:
     shopping_for: str = "self"
     memories: dict[str, str] = field(default_factory=dict)
+    memory_facts: list[MemoryFact] = field(default_factory=list)
     searches: dict = field(default_factory=dict)
     locale: str = "en"
     user_message: str = ""
     user_id: str = DEFAULT_USER_ID
+    seen_products: set[str] = field(default_factory=set)
+    last_search_filters: dict = field(default_factory=dict)
 
     @property
     def budget_key(self) -> str:
         return _BUDGET_ZH if self.locale == "zh" else _BUDGET
 
+    def constraint_exclusions(self) -> list[str]:
+        """Collect standing exclusion terms from constraint-category long-term memories."""
+        if self.shopping_for != "self":
+            return []
+        if self.memory_facts:
+            return long_term_exclude_terms(self.memory_facts)
+        if val := self.memories.get(_MATERIAL):
+            return [val]
+        return []
+
     def resolve(self, ledger):
         result = ledger.model_copy(deep=True)
         applied, overridden = {}, []
-        bkey = self.budget_key
         if self.shopping_for == "self":
+            # M10 zh open-category rule: never auto-lock cross-category bare budgets into SQL.
+            # Only standing `constraint` exclusion terms carry over as deterministic protection.
+            if self.locale == "zh":
+                for term in self.constraint_exclusions():
+                    if _MATERIAL in result.cleared_fields or any(
+                        canonical_term(v) == canonical_term(term)
+                        for v in result.hard_constraints.values()
+                    ):
+                        overridden.append(term)
+                    else:
+                        if term not in result.excluded_terms:
+                            result.excluded_terms.append(term)
+                        applied[f"constraint:{term}"] = term
+                return result, applied, overridden
+
+            bkey = self.budget_key
             if value := self.memories.get(bkey):
                 if (
                     result.max_price_usd is not None
@@ -80,8 +114,11 @@ def active_preferences(conn, state, *, locale: str | None = None, user_id: str =
     if state.shopping_for == "third_party":
         return state.third_party_ledger
     loc = locale or detect_catalog_locale(conn)
-    defaults = {m.key: m.value for m in list_user_memories(conn, user_id=user_id)}
-    return TurnContext(memories=defaults, locale=loc, user_id=user_id).resolve(state.ledger)[0]
+    facts = list_user_memories(conn, user_id=user_id)
+    defaults = {m.key: m.value for m in facts}
+    return TurnContext(
+        memories=defaults, memory_facts=facts, locale=loc, user_id=user_id
+    ).resolve(state.ledger)[0]
 
 
 def mark_cleared(ledger, key, cleared):

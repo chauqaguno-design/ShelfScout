@@ -77,12 +77,13 @@ def test_memory_crud_and_revision_chains(conn, api):
     assert api.delete(MEMORY, headers=headers(A)).is_success
     assert not db.memory_history(conn, user_id=A)
     db.upsert_user_memory(conn, KEY, "320", user_id=A)
-    assert active_preferences(conn, SessionState(), user_id=A).max_price_usd == 320
+    # M10: global bare budget memory is never auto-locked into SQL on zh storefront.
+    assert active_preferences(conn, SessionState(), user_id=A).max_price_usd is None
     assert api.delete("/api/memories", headers=headers(A)).json()["deleted"] == 1
     assert not db.memory_history(conn, user_id=A)
     assert api.get("/api/memories/history", headers=headers(B)).json()["items"] == b
     assert api.get("/api/memories", headers=headers(B)).json()["items"][0]["value"] == "280"
-    assert active_preferences(conn, SessionState(), user_id=B).max_price_usd == 280
+    assert active_preferences(conn, SessionState(), user_id=B).max_price_usd is None
     assert not db.list_user_memories(conn) and not db.memory_history(conn)
 
 
@@ -272,33 +273,51 @@ def test_failed_rebuild_keeps_legacy_tables(conn):
 
 
 def test_agent_memory_and_episodic_snapshot_are_private(conn, cache):
-    message = "记住我平时预算 387 元以内"
-    remember = call("manage_user_memory", action="set", key=KEY, value="387", source_quote=message)
+    message = "记住我日用小件预算一般在 387 元以内"
+    remember = call(
+        "manage_user_memory",
+        action="set",
+        key="daily_budget_note",
+        value="日用小件预算一般在 387 元以内",
+        category="context",
+    )
     llm = FakeLLMClient([remember], OK, OK, OK)
     agent = ShoppingLeadAgent(conn, llm, cache=cache)
     result = agent.run_turn("save", message, user_id=A)
-    assert result.saved_memories[0].value == "387"
+    assert result.saved_memories[0].value == "日用小件预算一般在 387 元以内"
     assert db.memory_history(conn, user_id=A)[0]["source_session_id"] == "save"
     assert not db.list_user_memories(conn) and not db.list_user_memories(conn, user_id=B)
     with conn:
         db.record_episode(conn, "save", "item_rejected", "PACK001", reason="太重", user_id=A)
-    db.upsert_user_memory(conn, "usual_size", "S", user_id=B)
+    db.upsert_user_memory(conn, "usual_size", "S", category="preference", user_id=B)
     agent.run_turn("owner", "双肩包", user_id=A)
     agent.run_turn("other", "双肩包", user_id=B)
-    personal, other = [json.loads(messages[-1]["content"].split("\n本轮状态：")[1])
-                       for messages, _, _ in llm.calls[-2:]]
-    assert personal["long_term_memories"] == {KEY: "387"}
+
+    def _extract_snapshot(messages):
+        raw = messages[-1]["content"].split("<shopper_context>\n", 1)[1].split("\n</shopper_context>", 1)[0]
+        return json.loads(raw)
+
+    personal, other = [_extract_snapshot(messages) for messages, _, _ in llm.calls[-2:]]
+    assert personal["long_term_memories"] == {
+        "context": [{"key": "daily_budget_note", "value": "日用小件预算一般在 387 元以内"}]
+    }
     assert personal["recent_episodes"][0]["reason"] == "太重"
-    assert other["long_term_memories"] == {"usual_size": "S"}
+    assert other["long_term_memories"] == {"preference": [{"key": "usual_size", "value": "S"}]}
     assert "recent_episodes" not in other
     assert "387" not in str(llm.calls[-1]) and "PACK001" not in str(llm.calls[-1])
     assert "user_id" not in str(llm.calls) and A not in str(llm.calls) and B not in str(llm.calls)
 
 
 def test_model_cannot_override_the_bound_user(conn):
-    message = "记住我平时预算 387 元以内"
-    forged = call("manage_user_memory", action="set", key=KEY, value="387",
-                  source_quote=message, user_id=B)
+    message = "记住我日用小件预算 387 元以内"
+    forged = call(
+        "manage_user_memory",
+        action="set",
+        key="daily_budget_note",
+        value="387元以内",
+        category="context",
+        user_id=B,
+    )
     llm = FakeLLMClient([forged], OK)
     result = ShoppingLeadAgent(conn, llm).run_turn("first", message, user_id=A)
     assert any(t.name == "manage_user_memory" and t.error for t in result.trace)

@@ -1,21 +1,43 @@
 # ShelfScout（寻架）
 
 对话式电商导购与受控模拟交易 AI Agent，支持**双目录模式**：
-- **中文淘宝全品类版（M9 / M9.6 默认，`CATALOG_LOCALE=zh`）**：基于阿里公开多模态商品库 `alibabagroup/eMCR` 清洗的 **18,971 件全量有价中文淘宝商品**（人民币 `¥/CNY`、主图、结构化 `property_kvs` 与 OCR 文本），搭配 **`jieba + SQLite FTS5` + 本地 `BAAI/bge-m3-onnx-int8`（1024 维 FP16）两阶段混合检索**。
+- **中文淘宝全品类版（M10 旗舰默认，`CATALOG_LOCALE=zh`）**：基于阿里公开多模态商品库 `alibabagroup/eMCR` 清洗的 **18,971 件全量有价中文淘宝商品**（人民币 `¥/CNY`、主图、结构化 `property_kvs` 与 OCR 文本），搭配 **`jieba + SQLite FTS5` + 本地 `BAAI/bge-m3-onnx-int8`（1024 维 FP16）两阶段混合检索**，并采用对标 Anthropic `commerce-agents` 的开放品类架构。
 - **英文跨境商品版（M0–M8 兼容保留，`CATALOG_LOCALE=en`）**：基于 50,000 件 Amazon 英文商品目录（`all-MiniLM-L6-v2` + Cache-Aside 懒加载中文翻译），完整保留 246 条历史回归测试。
 
-技术栈为 Python 3.12、FastAPI、DeepSeek Function Calling、SQLite（WAL / FTS5）、ONNX Runtime、可选 Redis 和 Vue 3。下单前必须由用户本人点击确认，提交时在单事务内复核价格、库存与版本，并按幂等键防超时重复下单。
+技术栈为 Python 3.12、FastAPI、OpenAI SDK（DeepSeek Function Calling）、SQLite、ONNX Runtime、可选 Redis 和 Vue 3。下单前必须由用户本人点击确认，提交时在单事务内复核价格、库存与版本，并按幂等键防超时重复下单。
 
-## M9 / M9.6 中文淘宝全品类版与架构演进
+## M10 开放品类旗舰架构演进（`m10-complete`）
 
-相比早期依赖重正则预解析用户意图的英文版，中文淘宝版完成了三项核心演进：
-1. **中文混合检索与双语隔离**：通过 `CATALOG_LOCALE=zh` 自动切换至 `data/shelfscout_zh.db` 与 `data/index_zh`（`BGE-M3`），原生支持人民币价格与满减券（`WELCOME15` 满 ¥100 减 ¥15、`SAVE40` 满 ¥300 减 ¥40、`SAVE80` 满 ¥600 减 ¥80），前端渲染真实淘宝缩略图与结构化规格芯片，无依据评分默认隐藏。
-2. **去 NL 正则瘦身 + 确定性信任边界与交互式回问**：
-   - 删除中文路径中约 230 行用户意图自然语言正则与硬编码品类/材质/颜色词表，由 LLM 原生 Tool Calling 负责开放式中文意图理解；
-   - 程序层仅守信任边界：放宽预算/改条件必须提供逐字 `user_authorization_quote` 并核验金额；长期记忆读写收口至显式工具 `manage_user_memory` 并由代购硬隔离守门；商品侧由**结构化主材质字段**（如 `刀身材质: 铁`）否决淘宝 SEO 标题堆词；触发 `CONSENT_REQUIRED` 或 0 命中时不再冷硬报错，而是透传反问并在前端渲染带快捷选项与自定义输入框的「待你确认」交互卡片。
-3. **开源标准四件套主循环控制**：采用 12 步宽松保险丝 + 连续 2 步停滞早停熔断（`stagnation_breaker`）+ 剩 2 步收敛提醒 + 触顶强制补跑 1 轮 `tools=None` 软着陆收尾（`graceful_wrap_up`），消除复杂多品类凑单在步数上限处被硬截断退化的问题。
+在 M9.7 多用户隔离基础上，M10 按**开放品类第一性原理（不为不确定商品类型硬编码过重字段）**完成了 5 项架构级升级：
 
-4. **M9.7 轻量级多用户隔离（`user_id`）**：通过 `X-User-Id` 请求头在服务端绑定用户身份（严禁暴露给 LLM 工具参数，防提示注入越权读写他人记忆），`user_memories` 升级为 `(user_id, key)` 联合主键并支持老库无损迁移，跨用户访问会话返回 `403`，偏好变更仅清理当前用户 Redis 缓存；前端顶栏提供免登录 A/B 演示用户切换。
+1. **拆除刚性偏好账本，开放无冗余检索**：
+   - 中文主路径移除 `PreferenceLedger`、`update_preferences` 与脆弱的中文原话引用正则，预算、尺码、品类均为 `search_catalog` 可选即时参数，用户未提预算时默认直接开搜（Search by default），彻底消除全局裸预算（如“小件 150 元”）误锁电饭煲/高价家电的跨品类硬约束。
+   - 商品侧依然保留结构化主材质否决标题党、中文否定极性豁免（`0添加蔗糖、香精`）与零命中单维放宽精确计数。
+2. **三分类开放长期记忆 + 确定性 `MemoryWriteFilter` + `purge_generation` 防幽灵写回**：
+   - 取消 6 键死枚举，改为开放语义 `key` + 独立自然语言 `value` + 三类执行分层：`constraint`（跨品类材质/成分红线，可选 `exclude_terms` 自动排雷）、`preference`（尺码/风格/品牌软偏好，不注入跨品类排除）、`context`（家庭背景与单键覆写的 `current_project` 正在筹备企划）。
+   - 长期记忆分 **Tier-1 常驻画像（上限 8 条，强制置顶 `constraint` 与 `current_project`）** 与 **Tier-2 按需召回（`recall_memories`）**；写入路径受确定性 `MemoryWriteFilter` 保护（拦截手机号、银行卡、身份证、邮箱与注入标签），配合 `purge_generation` 单调版本代数防清空后并发幽灵写回；买家记忆采用低摩擦直接写入 + 前端一键撤销，代购模式严格隔离。
+3. **原生 Agent 购物车闭环（`PROVENANCE_GATE`）与真实订单回购（`get_my_orders`）**：
+   - 新增 `get_cart / add_to_cart / remove_from_cart`（13 个中文旗舰工具），加购前经确定性 `PROVENANCE_GATE` 核验商品必须源自本会话检索/详情或历史订单，限制行数（≤8）与单品件数（≤10），实时计算满减差额并通过 SSE `cart_update` 同步右侧选购清单。
+   - 新增 `get_my_orders` 按服务端绑定 `user_id` 查询真实历史订单并自动将已购商品写入 Provenance，支持跨会话一键回购加购且严防跨租户越权。
+4. **三层上下文工程（`context.py`）**：
+   - **Step-safe Microcompact**：以当前激活步骤（整批 `assistant(tool_calls)` + 全部并发 `tool` 返回）为原子保护尾，仅对早期步骤做保留 `price_cny` 与 `<catalog_data>` 围栏的结构化折叠。
+   - **Token 阈值触发 Epoch 摘要**：支持按 Token 阈值早于 8 轮触发分段摘要，从目录库回填 `discussed_items` 的真实标题与人民币价格，修复二次压缩丢失历史事实的问题，并支持轻量 LLM 蒸馏与确定性降级。
+5. **生产级 Harness、统一数据围栏与 `StorefrontBackend` 解耦**：
+   - **同轮读工具并发调度**：将连续 2+ 个只读工具调用派发至线程池，使用 `PRAGMA query_only=ON` 隔离 SQLite 读连接并发执行；写工具作为因果屏障立即提交状态。
+   - **统一 `DataFence`（`fencing.py`）与输出价格核验守卫**：商品标题、店铺、详情字典、OCR 与错误信息全链路经 `CATALOG_FENCE` 清洗并包裹 `<catalog_data>`，动态画像包裹 `<shopper_context>`；终答阶段额外执行 `_check_price_grounding` 拦截注入诱发的未核实虚假低价（如 `¥1.00`）。
+   - **资源熔断与商城接口解耦**：单例连接池复用（`timeout=45s, max_retries=2, max_tokens=2048`）、Harness 墙钟与累计 Prompt Token 软着陆熔断、磁盘双语 `skills/planning-goals/SKILL.md` 及 `StorefrontBackend` Protocol（`LocalSQLiteStorefront` 可无缝替换外部电商/ERP 后端）。
+
+### M10 专项端到端实测（[完整报告](docs/eval_zh_m10_report.md)）
+
+在真实 `deepseek-chat` + 18,971 件淘宝目录 + `BGE-M3` 混合检索上运行 15 题 M10 全维度实机评测（`scripts/eval_zh_m10.py --mode live`），单次实测通过 **14/15（93.3%）**，总耗时 **110.1s**，总 API 成本 **\$0.0627**：
+
+| Suite | M10 专项评测维度 | 实测通过率 |
+| :--- | :--- | :---: |
+| **M1** | 无预算开放直搜、零全局裸预算跨品类锁死（小件 ¥150 不锁电饭煲）、开放语义记忆与 `current_project` | **3/3** |
+| **M2** | `constraint` 红线自动排雷+显式破例、`MemoryWriteFilter` 拦截 PII、代购隔离与切回 | **3/3** |
+| **M3** | Agent 自主购物车（`PROVENANCE_GATE`）、删减+原子报价幂等、真实订单跨租户隔离+一键回购 | **2/3** |
+| **M4** | 中文否定极性（0添加蔗糖/香精豁免）、零命中单维精确计数、隔离对比子代理+口头催单 0 扣款 | **3/3** |
+| **M5** | 商品字段提示词注入围栏+价格核验防 `¥1` 伪造、虚假编号防幻觉、Token 触发 Epoch 压缩 | **3/3** |
 
 ### 界面实拍
 
@@ -42,7 +64,7 @@ $env:CATALOG_LOCALE='zh'; uv run --extra retrieval uvicorn app.main:app --app-di
 cd frontend; npm install; npm run dev
 ```
 
-打开 [寻架](http://localhost:5173) 即可体验中文淘宝导购、横向比价、多品类凑单、交互式回问确认、顶栏 A/B 多用户隔离切换与右上角「工程演示」调用追踪。离线全量回归（**273 条单测**，涵盖 M1–M9.7 全部中英文与多用户隔离测试）无需密钥或目录即可运行：`uv run pytest -q`、`uv run ruff check backend scripts`。
+打开 [寻架](http://localhost:5173) 即可体验中文淘宝开放直搜、三分类长期记忆一键撤销、Agent 自主加购实时同步右侧清单、历史订单回购、顶栏 A/B 多用户隔离切换与右上角「工程演示」调用追踪。离线全量回归（**305 条单测**，涵盖 M0–M10 全部中英文、多用户隔离与并发/围栏/购物车测试）无需密钥或目录即可运行：`uv run pytest -q`、`uv run ruff check backend scripts`。
 
 ### 阿里官方 `eMCR` 972 题中文 RAG 检索五组消融（[完整报告](docs/eval_zh_retrieval_ablation_report.md)）
 
@@ -78,8 +100,8 @@ cd frontend; npm install; npm run dev
 ### 已知边界与工程声明
 
 - **真实商品目录 vs 本地模拟交易**：商品标题、标价、属性、OCR 与主图均来自 `alibabagroup/eMCR` 公开真实数据；SKU 规格变体、库存扣减、满减券核销与订单确认均为本地 SQLite 模拟事务，未接入真实第三方支付。
-- **非「零正则」而是「去 NL 意图正则」**：中文路径已移除自然语言偏好/词表正则，但仍保留作用域切换、拒绝/否定检测、提示注入清洗与引用校验等少量确定性边界规则；英文兼容路径保留原逻辑以维持 246 条旧测试。
-- **同轮多工具顺序执行**：模型可在单步输出多个工具调用减少 LLM 往返次数，后端按「先偏好更新、后检索」顺序串行执行以保证状态一致性。
+- **非「零正则」而是「去 NL 意图正则」**：M10 中文路径已彻底移除自然语言偏好词表、刚性偏好账本与中文原话引用正则，仅保留作用域切换、PII 敏感信息拦截（`MemoryWriteFilter`）、提示注入清洗与价格核验等少量确定性安全边界；英文兼容路径保留原逻辑以维持 246 条旧测试。
+- **同轮连续只读并发 + 写操作因果屏障**：模型单步输出的连续 2+ 个不同只读工具（`search_catalog` / `get_product_detail` / `get_cart` / `get_my_orders` / `recall_memories`）通过 `ThreadPoolExecutor` 与只读 SQLite 隔离连接并发执行，写操作自动充当因果屏障按原序立即提交。
 
 ---
 

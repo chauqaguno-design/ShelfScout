@@ -27,7 +27,8 @@ from app import db, memory
 from app.db import connect_db, detect_catalog_locale, get_product, init_db, load_state
 from app.preferences import active_preferences, mark_cleared
 from app.llm import DeepSeekClient
-from app.schemas import ProductRecord, QuoteSnapshot, SkuInfo
+from app.schemas import MemoryCategory, ProductRecord, QuoteSnapshot, SkuInfo
+from app.storefront import LocalSQLiteStorefront
 from app.translate import ensure_titles_zh
 
 
@@ -49,6 +50,8 @@ class ChatStreamRequest(BaseModel):
 class MemoryUpsertRequest(BaseModel):
     value: str
     source: str = "manual"
+    category: MemoryCategory | None = None
+    exclude_terms: list[str] | None = None
 
 
 class PreferencePatchRequest(BaseModel):
@@ -177,7 +180,7 @@ def _save_turn_stage(conn, result, *, user_id: str = db.DEFAULT_USER_ID):
         stage["bundle_estimate"] = bundle.model_dump()
         ids = [i.parent_asin for i in bundle.items] + bundle.missing_price_asins
         stage["shortlist_asins"] = list(dict.fromkeys(stage["shortlist_asins"] + ids))[:8]
-    if result.pending_quote or result.bundle_estimate:
+    if result.pending_quote or result.bundle_estimate or result.cart_updated:
         stage["active_tab"] = "shortlist"
     with conn:
         db.save_stage(conn, result.session_id, stage, user_id=user_id)
@@ -196,10 +199,11 @@ def create_app(
 ) -> FastAPI:
     path = (db_path or settings.database_path).resolve()
     rate = settings.usd_to_cny_rate if usd_to_cny is None else usd_to_cny
-    make_llm = llm_factory or DeepSeekClient
+    shared_llm = DeepSeekClient() if llm_factory is None else None
+    make_llm = llm_factory or (lambda: shared_llm)
     active_translator = translator_factory
     if active_translator is None and llm_factory is None and settings.deepseek_api_key.strip():
-        active_translator = DeepSeekClient
+        active_translator = lambda: shared_llm  # noqa: E731
     with closing(connect_db(path)) as conn:
         init_db(conn)
         locale = detect_catalog_locale(conn)
@@ -272,10 +276,23 @@ def create_app(
 
         def run(enqueue):
             with session_lock(req.session_id), closing(connect_db(path)) as conn:
-                agent = ShoppingLeadAgent(
-                    conn, make_llm(), cache=cache, usd_to_cny=rate, category_skus=category_skus,
+                sf = LocalSQLiteStorefront(
+                    conn,
+                    usd_to_cny=rate,
+                    category_skus=category_skus,
                     retriever=retriever,
                     reranker=reranker,
+                    locale=locale,
+                )
+                agent = ShoppingLeadAgent(
+                    conn,
+                    make_llm(),
+                    cache=cache,
+                    usd_to_cny=rate,
+                    category_skus=category_skus,
+                    retriever=retriever,
+                    reranker=reranker,
+                    storefront=sf,
                 )
                 result = agent.run_turn(req.session_id, req.message, on_event=enqueue, user_id=user_id)
                 quote = result.pending_quote
@@ -290,12 +307,22 @@ def create_app(
                     extra_ids.extend(result.bundle_estimate.missing_price_asins)
                 if result.compare_report:
                     extra_ids.extend(i.parent_asin for i in result.compare_report.items)
+                if result.cart:
+                    extra_ids.extend(result.cart.get("shortlist_asins") or [])
                 products_to_show.extend(_products(conn, dict.fromkeys(extra_ids), rate))
                 titles = ensure_titles_zh(conn, products_to_show, active_translator)
                 for item in items:
                     item.title_zh = titles.get(item.parent_asin)
                 _save_turn_stage(conn, result, user_id=user_id)
-                return result, card
+                cart_view = None
+                if result.cart_updated and result.cart is not None:
+                    sl = _products(conn, result.cart.get("shortlist_asins") or [], rate)
+                    cart_view = {
+                        "cart": result.cart,
+                        "shortlist": [p.model_dump() for p in sl],
+                        "shortlist_summary": summarize_shortlist(conn, sl),
+                    }
+                return result, card, cart_view
 
         async def stream():
             loop = asyncio.get_running_loop()
@@ -309,7 +336,9 @@ def create_app(
             try:
                 while (event := await queue.get()) is not None:
                     yield _sse(event["type"], event)
-                result, card = await worker
+                result, card, cart_view = await worker
+                # Tool progress streams live above; final reply emits atomically after server-side
+                # Provenance and Price Grounding verification completes.
                 for i in range(0, len(result.reply), 24):
                     yield _sse("text_delta", {"delta": result.reply[i:i + 24]})
                 if result.products:
@@ -319,6 +348,8 @@ def create_app(
                     yield _sse("compare_report", result.compare_report.model_dump())
                 if card:
                     yield _sse("quote_card", jsonable_encoder(card))
+                if cart_view:
+                    yield _sse("cart_update", jsonable_encoder(cart_view))
                 if result.bundle_estimate:
                     yield _sse("bundle_plan", result.bundle_estimate.model_dump())
                 if result.suggestions:
@@ -330,6 +361,7 @@ def create_app(
                     "steps": [s.model_dump() for s in result.trace],
                     "usage": result.usage.model_dump(),
                     "preferences": result.preferences.model_dump(),
+                    "last_search_filters": result.last_search_filters,
                     "ask_attribute": result.ask_attribute,
                 })
             except Exception as exc:
@@ -428,12 +460,21 @@ def create_app(
 
     @api.put("/api/memories/{key}")
     def put_memory(key: str, req: MemoryUpsertRequest, user_id: UserId):
+        cat: str | None = req.category
+        excl: list[str] | None = req.exclude_terms
         try:
-            key, value = memory.validate_and_normalize_memory(key, req.value, locale=locale)
+            if locale == "zh":
+                key, value, cat, excl = memory.validate_open_memory(
+                    key, req.value, category=req.category, exclude_terms=req.exclude_terms
+                )
+            else:
+                key, value = memory.validate_and_normalize_memory(key, req.value, locale=locale)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         with closing(connect_db(path)) as conn:
-            fact = db.upsert_user_memory(conn, key, value, req.source, user_id=user_id)
+            fact = db.upsert_user_memory(
+                conn, key, value, req.source, category=cat, exclude_terms=excl, user_id=user_id
+            )
             invalidate_sessions(cache, conn, user_id=user_id)
             return fact
 
@@ -597,7 +638,8 @@ def create_app(
                 trace["usage"] = json.loads(trace.pop("usage_json"))
                 traces.append(trace)
             return {
-                "session_id": session_id, "user_id": user_id, "preferences": ledger, "history": history,
+                "session_id": session_id, "user_id": user_id, "preferences": ledger,
+                "last_search_filters": state.last_search_filters, "history": history,
                 "shopping_for": state.shopping_for,
                 "memories": [m.model_dump() for m in db.list_user_memories(conn, user_id=user_id)],
                 "stage": _stage_view(conn, db.load_stage(conn, session_id, user_id=user_id), rate),

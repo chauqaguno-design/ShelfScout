@@ -135,7 +135,15 @@ export interface ConfirmOrderResult {
   drifted_parent_asin: string | null
 }
 export interface ProductDetailResponse { product: ProductRecord; skus: SkuInfo[]; active_coupons: CouponInfo[] }
-export interface MemoryFact { key: string; value: string; source: string; updated_at: string }
+export type MemoryCategory = 'constraint' | 'preference' | 'context'
+export interface MemoryFact {
+  key: string
+  value: string
+  category?: MemoryCategory
+  exclude_terms?: string[]
+  source: string
+  updated_at: string
+}
 export interface MemoryRevision {
   id: number; key: string; version: number; operation: 'set' | 'retract'
   value: string | null; source: string; source_quote: string | null; created_at: string
@@ -205,6 +213,7 @@ export interface Session {
   stage: Stage
   session_id: string
   preferences: PreferenceLedger
+  last_search_filters?: Record<string, unknown>
   memories: MemoryFact[]
   history: { role: 'user' | 'assistant'; content: string }[]
   pending_quote: QuoteCardData | null
@@ -230,10 +239,26 @@ interface EventPayload {
   product_card: { products: ProductRecord[] }
   compare_report: CompareReport
   quote_card: QuoteCardData
+  cart_update: {
+    cart: {
+      item_count: number
+      subtotal_cents: number
+      final_price_cents: number
+      best_coupon_code: string | null
+      amount_to_next_coupon_cents: number | null
+      shortlist_asins: string[]
+    }
+    shortlist?: ProductRecord[]
+    shortlist_summary?: Shortlist['shortlist_summary']
+  }
   bundle_plan: BundleEstimate
   suggestions: { items: string[] }
   memory_saved: { items: MemoryFact[] }
-  trace: Trace & { preferences: PreferenceLedger; ask_attribute: string | null }
+  trace: Trace & {
+    preferences: PreferenceLedger
+    last_search_filters?: Record<string, unknown>
+    ask_attribute: string | null
+  }
   error: { message: string }
   done: { session_id: string; ok: boolean }
 }

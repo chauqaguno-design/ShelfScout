@@ -1,7 +1,10 @@
 """Read the local skill index without exposing playbooks in the static prompt."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 
 @dataclass(frozen=True)
@@ -9,6 +12,22 @@ class Skill:
     name: str
     description: str
     body: str
+    body_zh: str | None = None
+
+    def render(self, locale: str = "en") -> str:
+        if locale == "zh" and self.body_zh:
+            return self.body_zh
+        return self.body
+
+
+def _split_locale_sections(raw_body: str) -> tuple[str, str | None]:
+    zh_m = re.search(r"<!--\s*locale:zh\s*-->(.*?)(?=<!--\s*locale:|\Z)", raw_body, re.S)
+    en_m = re.search(r"<!--\s*locale:en\s*-->(.*?)(?=<!--\s*locale:|\Z)", raw_body, re.S)
+    if zh_m or en_m:
+        body_en = en_m.group(1).strip() if en_m else raw_body.strip()
+        body_zh = zh_m.group(1).strip() if zh_m else None
+        return body_en, body_zh
+    return raw_body.strip(), None
 
 
 def _read_skill(path: Path) -> Skill:
@@ -22,7 +41,8 @@ def _read_skill(path: Path) -> Skill:
         fields[key.strip()] = value.strip()
     if fields["name"] != path.parent.name:
         raise ValueError(f"Skill name does not match directory: {path}")
-    return Skill(fields["name"], fields["description"], "\n".join(lines[end + 1:]).strip())
+    body_en, body_zh = _split_locale_sections("\n".join(lines[end + 1:]))
+    return Skill(fields["name"], fields["description"], body_en, body_zh)
 
 
 _ROOT = Path(__file__).parent / "skills"

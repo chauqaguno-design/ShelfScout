@@ -200,42 +200,48 @@ def test_zh_retrieval_and_m95_quote_gated_tools():
     preferences.sync_user(ledger, "帮我配一套菜刀和保温杯，总预算 350 元，不要塑料。", {}, locale="zh")
     assert ledger == PreferenceLedger()
 
-    # M9.5: explicit LLM manage_user_memory tool with verbatim quote gating + third-party block.
-    turn_self = preferences.TurnConstraints(
+    # M10: open 3-category manage_user_memory with PII/injection filter + third-party block.
+    turn_self = preferences.TurnContext(
         shopping_for="self",
         memories={},
         locale="zh",
-        user_message="记住我平时预算 300 元以内，避开蔗糖。",
+        user_message="记住我不买含蔗糖的食品，平时鞋码 42。",
     )
     p_set, _ = execute_tool(
         conn,
         "manage_user_memory",
-        {"action": "set", "key": "typical_max_budget_cny", "value": "300", "source_quote": "平时预算 300 元以内"},
+        {
+            "action": "set",
+            "key": "dietary_no_sucrose",
+            "value": "不买含蔗糖的食品",
+            "category": "constraint",
+            "exclude_terms": ["蔗糖"],
+        },
         ledger,
         compare=None,
         turn=turn_self,
     )
-    assert p_set["ok"] is True and p_set["fact"]["value"] == "300"
+    assert p_set["ok"] is True and p_set["fact"]["category"] == "constraint"
+    assert p_set["fact"]["exclude_terms"] == ["蔗糖"]
 
-    # Forged quote or browse-only message must be rejected deterministically.
-    turn_browse = preferences.TurnConstraints(
-        shopping_for="self",
-        memories=turn_self.memories,
-        locale="zh",
-        user_message="我随便看看 200 元以内的不锈钢菜刀，先不用记住我的偏好。",
-    )
-    p_blocked, _ = execute_tool(
+    # Deterministic MemoryWriteFilter rejects PII (phone/ID/card) and prompt injection.
+    p_pii, _ = execute_tool(
         conn,
         "manage_user_memory",
-        {"action": "set", "key": "typical_max_budget_cny", "value": "200", "source_quote": "200 元以内"},
+        {
+            "action": "set",
+            "key": "contact_phone",
+            "value": "手机号 13812345678",
+            "category": "context",
+        },
         ledger,
         compare=None,
-        turn=turn_browse,
+        turn=turn_self,
     )
-    assert p_blocked.get("code") == "MEMORY_POLICY_BLOCKED"
+    assert p_pii.get("status") == "blocked" and p_pii.get("gate") == "memory_write_filter"
 
     # Third-party scope strictly blocks memory writes.
-    turn_gift = preferences.TurnConstraints(
+    turn_gift = preferences.TurnContext(
         shopping_for="third_party",
         memories=turn_self.memories,
         locale="zh",
@@ -244,45 +250,28 @@ def test_zh_retrieval_and_m95_quote_gated_tools():
     p_gift, _ = execute_tool(
         conn,
         "manage_user_memory",
-        {"action": "set", "key": "typical_max_budget_cny", "value": "500", "source_quote": "平时预算 500 元"},
+        {
+            "action": "set",
+            "key": "friend_budget",
+            "value": "500元",
+            "category": "context",
+        },
         ledger,
         compare=None,
         turn=turn_gift,
     )
-    assert p_gift.get("code") == "THIRD_PARTY_ISOLATION"
+    assert p_gift.get("status") == "blocked" and p_gift.get("gate") == "third_party_isolation"
 
-    # M9.5: Verbatim quote authorization unlocks explicit budget raise / category switch,
-    # while blocking silent relaxation when user said "先别替我改条件".
-    ledger_s = PreferenceLedger(category="帽子", max_price_usd=100.0, hard_constraints={"material": "纯棉"})
-    turn_forbid = preferences.TurnConstraints(
-        shopping_for="self", memories={}, locale="zh",
-        user_message="要是没有，先别替我改条件。",
-    )
-    p_deny, _ = execute_tool(
+    # M10: update_preferences is retired on zh; instant search accepts open parameters directly.
+    p_unknown, _ = execute_tool(
         conn,
         "update_preferences",
-        {"set_max_price_cny": 200, "user_authorization_quote": "先别替我改条件"},
-        ledger_s,
+        {"set_max_price_cny": 200},
+        ledger,
         compare=None,
-        turn=turn_forbid,
+        turn=turn_self,
     )
-    assert p_deny.get("code") == "CONSENT_REQUIRED"
-
-    turn_allow = preferences.TurnConstraints(
-        shopping_for="self", memories={}, locale="zh",
-        user_message="帽子不看了，换电饭煲，预算提高到 300 元。",
-    )
-    p_ok, _ = execute_tool(
-        conn,
-        "update_preferences",
-        {"set_category": "电饭煲", "set_max_price_cny": 300, "user_authorization_quote": "换电饭煲，预算提高到 300 元"},
-        ledger_s,
-        compare=None,
-        turn=turn_allow,
-    )
-    assert "error" not in p_ok
-    assert ledger_s.category == "电饭煲" and ledger_s.max_price_usd == 300.0
-    assert "material" not in ledger_s.hard_constraints  # stale hat constraint auto-cleared!
+    assert "error" in p_unknown and "Unknown tool" in p_unknown["error"]
 
 
 def test_zh_open_vocabulary_generalization():
@@ -315,9 +304,18 @@ def test_zh_open_vocabulary_generalization():
 
 def test_zh_tools_cny_contract_and_en_unchanged():
     assert len(TOOL_SCHEMAS) == 8
-    assert len(TOOL_SCHEMAS_ZH) == 9
+    assert len(TOOL_SCHEMAS_ZH) == 13
     zh_names = {t["function"]["name"] for t in TOOL_SCHEMAS_ZH}
-    assert "manage_user_memory" in zh_names and "confirm_order" not in zh_names
+    assert {
+        "search_catalog",
+        "manage_user_memory",
+        "recall_memories",
+        "get_cart",
+        "add_to_cart",
+        "remove_from_cart",
+        "get_my_orders",
+    } <= zh_names
+    assert "update_preferences" not in zh_names and "confirm_order" not in zh_names
     zh_search = next(t for t in TOOL_SCHEMAS_ZH if t["function"]["name"] == "search_catalog")
     assert "max_price_cny" in zh_search["function"]["parameters"]["properties"]
     assert "max_price_usd" not in zh_search["function"]["parameters"]["properties"]
@@ -412,46 +410,25 @@ def test_zh_api_health_swap_and_id_prefetch(tmp_path):
     assert mem.status_code == 200 and mem.json()["value"] == "300"
 
 
-def test_zh_bundle_blocks_single_sku_quote_and_clears_on_single_cat():
-    from app.preferences import TurnConstraints
-
+def test_zh_bundle_estimate_and_single_sku_quote():
     conn = db.connect_db(":memory:")
     _seed_zh_db(conn)
     skus = checkout.ensure_skus_for_product(conn, "a0011223344556677", category_aware=True)
     ledger = PreferenceLedger()
-    turn = TurnConstraints(locale="zh", user_message="配一套菜刀和炒锅，总预算 350 元")
-    execute_tool(
+    turn = preferences.TurnContext(locale="zh", user_message="配一套菜刀和保温杯，总预算 350 元")
+    est, _ = execute_tool(
         conn,
-        "update_preferences",
-        {"set_bundle_budget_cny": 350, "clear_category": True},
-        ledger,
-        compare=None,
-        turn=turn,
-    )
-    assert ledger.bundle_budget_usd == 350.0
-    blocked, _ = execute_tool(
-        conn,
-        "create_order_quote",
-        {"sku_id": skus[0].sku_id, "quantity": 1},
+        "estimate_bundle",
+        {"parent_asins": ["a0011223344556677", "d8000000000000001"], "budget_cny": 350},
         ledger,
         compare=None,
         session_id="s-bundle",
         turn=turn,
     )
-    assert blocked.get("code") == "USE_ESTIMATE_BUNDLE"
+    assert est["final_price_cents"] == 32400 and est["within_budget"] is True
     assert conn.execute("SELECT COUNT(*) FROM quote_snapshots").fetchone()[0] == 0
 
-    # Switching back to a single category clears bundle_budget_usd so single-item quote works.
-    turn2 = TurnConstraints(locale="zh", user_message="只买一把 200 元以内的菜刀")
-    execute_tool(
-        conn,
-        "update_preferences",
-        {"set_category": "菜刀", "set_max_price_cny": 200, "user_authorization_quote": "只买一把 200 元以内的菜刀"},
-        ledger,
-        compare=None,
-        turn=turn2,
-    )
-    assert ledger.bundle_budget_usd is None
+    # Single-SKU quote snapshot creates PENDING quote (never commits order directly).
     quote, _ = execute_tool(
         conn,
         "create_order_quote",
@@ -459,9 +436,9 @@ def test_zh_bundle_blocks_single_sku_quote_and_clears_on_single_cat():
         ledger,
         compare=None,
         session_id="s-bundle",
-        turn=turn2,
+        turn=turn,
     )
-    assert "quote_id" in quote
+    assert "quote_id" in quote and quote["status"] == "PENDING"
 
 
 def test_zh_grounding_retry_recovers_ungrounded_asins(tmp_path):
@@ -526,7 +503,7 @@ def test_parse_recovers_single_trailing_reply_json_after_long_preamble():
 def test_astra_p0_and_p1_security_and_retrieval_fixes():
     from app import context as ctx_mod
     from app.llm import ToolCall
-    from app.preferences import TurnConstraints, filters_for, verify_relaxation_quote
+    from app.preferences import filters_for
 
     # P0 #2: Self-return takes precedence over negated third-party phrase ("不帮朋友看了，现在帮我自己")
     conn = db.connect_db(":memory:")
@@ -583,57 +560,14 @@ def test_astra_p0_and_p1_security_and_retrieval_fixes():
     f_zh_key = filters_for(PreferenceLedger(hard_constraints={"材质": "不锈钢", "颜色": "黑色", "品牌": "十八子作"}))
     assert f_zh_key.material == "不锈钢" and f_zh_key.color == "黑色" and f_zh_key.brand == "十八子作"
 
-    # P0 #5: Authorization gates block bundle budget jump, unrelated quote "再看看", and negated memory retract
-    led = PreferenceLedger(bundle_budget_usd=200.0)
-    t_no_auth = TurnConstraints(locale="zh", user_message="再看看")
-    r_bundle, _ = execute_tool(conn, "update_preferences", {"set_bundle_budget_cny": 999}, led, compare=None, turn=t_no_auth)
-    assert r_bundle.get("code") == "CONSENT_REQUIRED" and led.bundle_budget_usd == 200.0
-
-    led_single = PreferenceLedger(max_price_usd=200.0)
-    r_fake, _ = execute_tool(
-        conn,
-        "update_preferences",
-        {"set_max_price_cny": 1000, "user_authorization_quote": "再看看"},
-        led_single,
-        compare=None,
-        turn=t_no_auth,
-    )
-    assert r_fake.get("code") == "CONSENT_REQUIRED" and led_single.max_price_usd == 200.0
-    assert verify_relaxation_quote("预算放宽到 300 元", "好吧，预算放宽到 300 元", conflict="max_price_usd", new_budget=300.0)
-
-    db.upsert_user_memory(conn, "typical_max_budget_cny", "200", source="explicit", source_quote="预算200")
-    t_neg_mem = TurnConstraints(locale="zh", user_message="不要忘掉我的预算记忆")
-    r_mem, _ = execute_tool(
-        conn,
-        "manage_user_memory",
-        {"action": "retract", "key": "typical_max_budget_cny", "source_quote": "忘掉我的预算记忆"},
-        PreferenceLedger(),
-        compare=None,
-        turn=t_neg_mem,
-    )
-    assert r_mem.get("code") == "MEMORY_POLICY_BLOCKED"
-
-    # P1 #4: revoke_terms=["max_price_cny"] actually revokes max_price_usd when authorized
-    led_rev = PreferenceLedger(max_price_usd=200.0)
-    t_rev = TurnConstraints(locale="zh", user_message="预算不限了，随便看看")
-    execute_tool(
-        conn,
-        "update_preferences",
-        {"revoke_terms": ["max_price_cny"], "user_authorization_quote": "预算不限了"},
-        led_rev,
-        compare=None,
-        turn=t_rev,
-    )
-    assert led_rev.max_price_usd is None
-
     # P1 #5: compact_tool_payload preserves price_cny
     compacted = json.loads(
         ctx_mod.compact_tool_payload("search_catalog", {"items": [{"parent_asin": "a0011223344556677", "price_cny": 196.0}]})
     )
     assert compacted["items"][0]["price_cny"] == 196.0
 
-    # P1 #3: Reversed batch [search_catalog, update_preferences] runs update_preferences first
-    class ReversedBatchLLM:
+    # M10: Parallel read batch (search_catalog + get_product_detail) works cleanly on zh
+    class ParallelReadLLM:
         def __init__(self):
             self.n = 0
 
@@ -644,63 +578,25 @@ def test_astra_p0_and_p1_security_and_retrieval_fixes():
                     content="",
                     tool_calls=[
                         ToolCall("c_search", "search_catalog", {"query": "不锈钢菜刀", "max_price_cny": 200}),
-                        ToolCall("c_pref", "update_preferences", {"set_category": "菜刀", "set_max_price_cny": 200}),
+                        ToolCall("c_det", "get_product_detail", {"parent_asin": "a0011223344556677"}),
                     ],
                     usage=LLMUsage(),
                 )
             return LLMResponse(
-                content='{"reply":"已找到十八子作菜刀。","product_asins":["a0011223344556677"]}',
+                content='{"reply":"已找到十八子作菜刀（¥196）。","product_asins":["a0011223344556677"]}',
                 tool_calls=[],
                 usage=LLMUsage(),
             )
 
-    res_batch = ShoppingLeadAgent(conn, ReversedBatchLLM(), category_skus=True).run_turn("s-batch", "找 200 元以内不锈钢菜刀")
+    res_batch = ShoppingLeadAgent(conn, ParallelReadLLM(), category_skus=True).run_turn("s-batch", "找 200 元以内不锈钢菜刀")
     assert [p.parent_asin for p in res_batch.products] == ["a0011223344556677"]
 
 
-def test_zh_consent_required_and_zero_hit_emit_interactive_clarification():
+def test_zh_zero_hit_emits_interactive_relaxation():
     from app.llm import ToolCall
 
     conn = db.connect_db(":memory:")
     _seed_zh_db(conn)
-    db.upsert_user_memory(conn, "typical_max_budget_cny", "150", source="explicit", source_quote="平时预算150")
-    # Seed session with temporary ¥100 hat ledger (simulating E09 T5 -> T6)
-    state = db.load_state(conn, "s-clarify")
-    state.ledger = PreferenceLedger(category="帽子", max_price_usd=100.0)
-    db.save_state(conn, "s-clarify", state)
-
-    class ClarifyStubLLM:
-        def __init__(self):
-            self.n = 0
-
-        def chat(self, messages, tools=None, response_format=None):
-            self.n += 1
-            if self.n == 1:
-                # Model tries to clear ¥100 temp budget -> CONSENT_REQUIRED with clarification_options!
-                return LLMResponse(
-                    content="",
-                    tool_calls=[ToolCall("c1", "update_preferences", {
-                        "set_category": "菜刀",
-                        "set_max_price_cny": None,
-                        "user_authorization_quote": "帽子算了，还是给我挑菜刀",
-                    })],
-                    usage=LLMUsage(),
-                )
-            return LLMResponse(
-                content=json.dumps({
-                    "reply": "上一轮看帽子设了 100 元上限，切回菜刀需要恢复平时 150 元预算吗？",
-                    "ask_attribute": "max_price_cny",
-                    "product_asins": [],
-                    "suggestions": [],
-                }, ensure_ascii=False),
-                tool_calls=[],
-                usage=LLMUsage(),
-            )
-
-    res = ShoppingLeadAgent(conn, ClarifyStubLLM(), category_skus=True).run_turn("s-clarify", "帽子算了，还是给我挑菜刀")
-    assert "恢复平时 150 元预算吗" in res.reply
-    assert res.ask_attribute == "max_price_cny"
-    assert any("150" in opt for opt in res.suggestions)
 
     # Zero-hit search emits ask_attribute="relaxation" + clickable suggestions
     class ZeroHitStubLLM:
@@ -727,12 +623,8 @@ def test_zh_stagnation_breaker_and_graceful_tool_free_wrap_up():
 
     conn = db.connect_db(":memory:")
     _seed_zh_db(conn)
-    db.upsert_user_memory(conn, "typical_max_budget_cny", "150", source="explicit", source_quote="平时预算150")
-    state = db.load_state(conn, "s-stag")
-    state.ledger = PreferenceLedger(category="帽子", max_price_usd=100.0)
-    db.save_state(conn, "s-stag", state)
 
-    # 1) Stagnation breaker trips on 2nd consecutive error step (instead of burning 12 steps)
+    # 1) Stagnation breaker trips on 2nd consecutive error step (repeated PROVENANCE_GATE block)
     #    and executes a tool-free wrap-up call (tools=None) to produce a clean clarification reply.
     class StagnantStubLLM:
         def __init__(self):
@@ -743,27 +635,27 @@ def test_zh_stagnation_breaker_and_graceful_tool_free_wrap_up():
             if tools is not None:
                 return LLMResponse(
                     content="",
-                    tool_calls=[ToolCall(f"e{len(self.calls)}", "update_preferences", {"set_max_price_cny": 500})],
+                    tool_calls=[ToolCall(f"e{len(self.calls)}", "add_to_cart", {"parent_asin": "UNSEEN999"})],
                     usage=LLMUsage(),
                 )
             return LLMResponse(
                 content=json.dumps({
-                    "reply": "当前预算上限为 100 元，需要恢复平时 150 元还是放宽到其他金额？",
-                    "ask_attribute": "max_price_cny",
+                    "reply": "该商品编号尚未在本会话检索核实，请先告诉我具体品类，我先为您检索再加入清单。",
+                    "ask_attribute": "category",
                     "product_asins": [],
-                    "suggestions": ["预算恢复到 150 元", "继续按 100 元以内"],
+                    "suggestions": ["先帮我搜索不锈钢菜刀", "查看我之前的订单"],
                 }, ensure_ascii=False),
                 tool_calls=[],
                 usage=LLMUsage(),
             )
 
     llm_stag = StagnantStubLLM()
-    res_stag = ShoppingLeadAgent(conn, llm_stag, category_skus=True).run_turn("s-stag", "继续看看")
+    res_stag = ShoppingLeadAgent(conn, llm_stag, category_skus=True).run_turn("s-stag", "把 UNSEEN999 加购物车")
     # Only 2 tool turns + 1 tool-free wrap-up (total 3 calls, not 12!)
     assert len(llm_stag.calls) == 3 and llm_stag.calls[-1][1] is None
     guard_names = {t.name for t in res_stag.trace if t.kind == "guard"}
     assert {"stagnation_breaker", "graceful_wrap_up"} <= guard_names
-    assert "恢复平时 150 元" in res_stag.reply and res_stag.ask_attribute == "max_price_cny"
+    assert "尚未在本会话检索核实" in res_stag.reply and res_stag.ask_attribute == "category"
 
     # 2) Remaining-steps nudge fires at remaining==2 and max_steps triggers tool-free wrap-up
     #    so the model still curates products cleanly instead of dumping raw fallback text.
@@ -802,7 +694,7 @@ def test_zh_stagnation_breaker_and_graceful_tool_free_wrap_up():
 
 
 def test_zh_structured_material_veto_and_compound_head_and_sku_keys():
-    from app.preferences import TurnConstraints, filters_for
+    from app.preferences import filters_for
     from app.schemas import TraceStep
 
     # 1) SEO title says "不锈钢", structured spec says "刀身材质: 铁" -> MUST VETO!
@@ -866,10 +758,16 @@ def test_zh_structured_material_veto_and_compound_head_and_sku_keys():
     # 4) Chinese tool & trace outputs use max_price_cny instead of max_price_usd.
     conn = db.connect_db(":memory:")
     _seed_zh_db(conn)
-    turn = TurnConstraints(locale="zh", user_message="找一把 200 元以内的不锈钢菜刀")
+    turn = preferences.TurnContext(locale="zh", user_message="找一把 200 元以内的不锈钢菜刀")
     led2 = PreferenceLedger()
-    out, _ = execute_tool(conn, "update_preferences", {"set_category": "菜刀", "set_max_price_cny": 200}, led2, compare=None, turn=turn)
-    assert out.get("max_price_cny") == 200.0 and "max_price_usd" not in out
     ev = TraceStep(step=1, kind="tool_call", name="search_catalog")
-    execute_tool(conn, "search_catalog", {"query": "不锈钢菜刀"}, led2, compare=None, turn=turn, event=ev)
+    execute_tool(
+        conn,
+        "search_catalog",
+        {"query": "不锈钢菜刀", "category": "菜刀", "max_price_cny": 200},
+        led2,
+        compare=None,
+        turn=turn,
+        event=ev,
+    )
     assert ev.effective_filters.get("max_price_cny") == 200.0 and "max_price_usd" not in ev.effective_filters

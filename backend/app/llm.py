@@ -48,7 +48,14 @@ class LLMResponse:
 
 
 class LLMClient(Protocol):
-    def chat(self, messages: list[dict], tools=None, response_format=None) -> LLMResponse: ...
+    def chat(
+        self,
+        messages: list[dict],
+        tools=None,
+        response_format=None,
+        *,
+        max_tokens: int | None = None,
+    ) -> LLMResponse: ...
 
 
 class DeepSeekClient:
@@ -57,16 +64,36 @@ class DeepSeekClient:
         api_key: str = settings.deepseek_api_key,
         base_url: str = settings.deepseek_base_url,
         model: str = settings.deepseek_model,
+        *,
+        timeout: float = 45.0,
+        max_retries: int = 2,
+        default_max_tokens: int = 2048,
     ):
-        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.client = OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
         self.model = model
+        self.default_max_tokens = default_max_tokens
 
-    def chat(self, messages: list[dict], tools=None, response_format=None) -> LLMResponse:
-        options = {}
+    def chat(
+        self,
+        messages: list[dict],
+        tools=None,
+        response_format=None,
+        *,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        options: dict = {}
         if tools is not None:
             options["tools"] = tools
         if response_format is not None:
             options["response_format"] = response_format
+        effective_max = self.default_max_tokens if max_tokens is None else max_tokens
+        if effective_max is not None and effective_max > 0:
+            options["max_tokens"] = effective_max
         start = perf_counter()
         result = self.client.chat.completions.create(model=self.model, messages=messages, **options)
         usage = LLMUsage(latency_ms=round((perf_counter() - start) * 1000))

@@ -127,6 +127,8 @@ class SessionState(SessionContext):
     shopping_for: Literal["self", "third_party"] = "self"
     third_party_ledger: PreferenceLedger = Field(default_factory=PreferenceLedger)
     third_party_messages: list[dict] = Field(default_factory=list)
+    last_search_filters: dict[str, Any] = Field(default_factory=dict)
+    seen_products: list[str] = Field(default_factory=list)
 
     @property
     def context(self) -> SessionContext:
@@ -252,9 +254,14 @@ class OrderRecord(BaseModel):
     created_at: str
 
 
+MemoryCategory = Literal["constraint", "preference", "context"]
+
+
 class MemoryFact(BaseModel):
     key: str
     value: str
+    category: MemoryCategory = "preference"
+    exclude_terms: list[str] = Field(default_factory=list)
     source: str = "explicit"
     updated_at: str = ""
     revision_id: int | None = None
@@ -303,6 +310,9 @@ class AgentTurnResult(BaseModel):
     loaded_skills: list[str] = Field(default_factory=list)
     bundle_estimate: BundleEstimate | None = None
     saved_memories: list[MemoryFact] = Field(default_factory=list)
+    cart_updated: bool = False
+    cart: dict[str, Any] | None = None
+    last_search_filters: dict[str, Any] = Field(default_factory=dict)
     preferences: PreferenceLedger
     trace: list[TraceStep] = Field(default_factory=list)
     usage: LLMUsage

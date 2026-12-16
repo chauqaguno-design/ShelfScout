@@ -14,8 +14,8 @@ const sym = computed(() => isZh.value ? '¥' : '$')
 const fmt = (cents: number) => money(cents, cur.value)
 const starters = computed(() => isZh.value ? [
   ['sparkles', '帮我配一套家用厨房升级组合（不锈钢菜刀 + 保温杯），总预算 350 元，凑满 ¥300 减 ¥40'],
-  ['search', '上班族久坐眼睛干涩，找一款 200 元以内便携式热敷眼部按摩仪'],
-  ['bookmark', '记住我平时预算 300 元以内，避开真皮'],
+  ['search', '帮我挑一款便携式热敷眼部按摩仪，把最推荐的那款直接加进选购清单'],
+  ['bookmark', '记住我运动鞋穿 42 码、自购避开真皮，另外下月准备一家三口秋季露营'],
   ['bag', '这次帮朋友买一款 200 元以内的不锈钢家用菜刀'],
 ] : [
   ['sparkles', '帮我配一套徒步装备（靴子 + 背包 + 帽子），总预算 100 美元（凑满 $80 减 $15）'],
@@ -109,10 +109,32 @@ const asin = ref<string | null>(null), edited = ref(false), memories = ref<Memor
 const labels: Record<string, string> = {
   usual_size: '服装尺码', usual_shoe_size: '常用鞋码', preferred_color: '偏好颜色',
   excluded_material: '避开材质/成分', typical_max_budget_usd: '常用预算',
-  typical_max_budget_cny: '常用预算', preferred_brand: '偏好品牌',
+  typical_max_budget_cny: '预算备注', preferred_brand: '偏好品牌',
+  current_project: '当前企划', shoe_sizing: '鞋码习惯', avoid_leather: '避开真皮',
 }
-const describe = (m: MemoryFact) => (labels[m.key] || m.key) + ' · '
-  + (m.key === 'typical_max_budget_usd' ? '$' : m.key === 'typical_max_budget_cny' ? '¥' : '') + m.value
+const catLabels: Record<string, string> = {
+  constraint: '红线', preference: '偏好', context: '背景',
+}
+const describe = (m: MemoryFact) => {
+  const cat = m.category ? `[${catLabels[m.category] || m.category}] ` : ''
+  const prefix = m.key === 'typical_max_budget_usd' ? '$' : m.key === 'typical_max_budget_cny' ? '¥' : ''
+  return cat + (labels[m.key] || m.key) + ' · ' + prefix + m.value
+}
+const lastSearchChips = computed(() => {
+  const f = session.value?.last_search_filters
+  if (!f || !isZh.value) return [] as string[]
+  const out: string[] = []
+  if (typeof f.query === 'string' && f.query) out.push('搜索词 · ' + f.query)
+  if (typeof f.category === 'string' && f.category) out.push(f.category)
+  if (typeof f.min_price_cny === 'number') out.push('最低 ¥' + f.min_price_cny)
+  if (typeof f.max_price_cny === 'number') out.push('预算 ≤ ¥' + f.max_price_cny)
+  if (typeof f.material === 'string' && f.material) out.push('材质 · ' + f.material)
+  if (typeof f.color === 'string' && f.color) out.push('颜色 · ' + f.color)
+  if (Array.isArray(f.must_exclude)) {
+    for (const term of f.must_exclude) if (typeof term === 'string') out.push('排除 · ' + term)
+  }
+  return out
+})
 const prefs = computed(() => session.value?.preferences)
 const tags = computed(() => {
   const p = prefs.value
@@ -249,11 +271,20 @@ async function send(message: string) {
         reply.update = '已生成单件报价'
         diff.value = undefined
       }
+      if (type === 'cart_update') {
+        reply.update = '已同步更新选购清单（' + data.cart.item_count + ' 件）'
+        if (session.value) {
+          if (data.shortlist) session.value.stage.shortlist = data.shortlist
+          if (data.shortlist_summary) session.value.stage.shortlist_summary = data.shortlist_summary
+          session.value.stage.active_tab = 'shortlist'
+        }
+      }
       if (type === 'trace') {
         reply.skills = data.loaded_skills
         reply.askAttribute = data.ask_attribute || undefined
         trace.value = data
         session.value!.preferences = data.preferences
+        if (data.last_search_filters) session.value!.last_search_filters = data.last_search_filters
       }
       if (type === 'error') reply.error = engineering.value ? data.message : '暂时无法完成本次请求，请稍后重试。'
       if (type === 'done' && !data.ok) reply.error ||= '对话未完成，请重试。'
@@ -353,16 +384,19 @@ async function drill(mode: DriftMode) {
       <div v-if="error" class="notice danger">{{ error }}</div>
         <section v-if="panel === 'preferences'" class="preferences">
           
-          <h3 class="row spread">当前会话
-            <button class="link" :disabled="busy || !Object.keys(eligible).length" :title="Object.values(eligible).join(' · ')" @click="saveDefaults"><Icon name="star"/>存为长期记忆</button>
+          <h3 class="row spread">{{ isZh ? '最近一次检索条件' : '当前会话' }}
+            <button v-if="!isZh" class="link" :disabled="busy || !Object.keys(eligible).length" :title="Object.values(eligible).join(' · ')" @click="saveDefaults"><Icon name="star"/>存为长期记忆</button>
           </h3>
-          <div class="row" v-if="tags.length || prefs?.revoked_history.length">
+          <div class="row" v-if="isZh && lastSearchChips.length">
+            <span v-for="chip in lastSearchChips" :key="chip" class="tag" :class="{ danger: chip.startsWith('排除') }">{{ chip }}</span>
+          </div>
+          <div class="row" v-else-if="tags.length || prefs?.revoked_history.length">
             <span v-for="[label, patch] in tags" :key="JSON.stringify(patch)" class="tag" :class="{ danger: patch.remove_excluded }">{{ label }}
               <button :disabled="busy" :aria-label="'移除' + label" @click="removeTag(patch)"><Icon name="x"/></button>
             </span>
             <s v-for="word in prefs?.revoked_history" class="tag">{{ word }}</s>
           </div>
-          <p v-else>对话中提到的品类、预算和偏好会显示在这里。</p>
+          <p v-else>{{ isZh ? '当前采用开放式即时检索（预算可选），每次检索实际生效的条件会显示在这里。' : '对话中提到的品类、预算和偏好会显示在这里。' }}</p>
           <button v-if="edited" class="link" :disabled="busy" @click="menu?.close(); send('请按当前会话的新条件重新搜索')"><Icon name="search"/>按新条件重搜</button>
           <h3 class="row spread">长期记忆（跨会话）<button v-if="memories.length || revisions.length" class="link" :disabled="busy" @click="forget(undefined, true)">彻底清空</button></h3>
           <div v-if="memories.length">

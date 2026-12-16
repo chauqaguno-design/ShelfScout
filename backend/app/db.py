@@ -233,18 +233,62 @@ def _init_memories(conn: sqlite3.Connection) -> None:
         user_id TEXT NOT NULL DEFAULT 'default',
         key TEXT NOT NULL,
         value TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'preference'
+            CHECK (category IN ('constraint','preference','context')),
+        exclude_terms_json TEXT NOT NULL DEFAULT '[]',
         source TEXT NOT NULL DEFAULT 'explicit',
         revision_id INTEGER REFERENCES user_memory_revisions(id),
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (user_id, key)
     )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS user_memory_meta (
+        user_id TEXT PRIMARY KEY,
+        purge_generation INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
     if not rebuild:
+        mem_cols = {r[1] for r in conn.execute("PRAGMA table_info(user_memories)")}
+        if "category" not in mem_cols:
+            conn.execute(
+                """ALTER TABLE user_memories ADD COLUMN category TEXT NOT NULL DEFAULT 'preference'
+                   CHECK (category IN ('constraint','preference','context'))"""
+            )
+            conn.execute(
+                "UPDATE user_memories SET category='constraint' WHERE key='excluded_material'"
+            )
+            conn.execute(
+                """UPDATE user_memories SET category='context'
+                   WHERE key IN ('current_project','typical_max_budget_cny','typical_max_budget_usd')"""
+            )
+        if "exclude_terms_json" not in mem_cols:
+            conn.execute(
+                "ALTER TABLE user_memories ADD COLUMN exclude_terms_json TEXT NOT NULL DEFAULT '[]'"
+            )
+            for row in conn.execute(
+                "SELECT user_id, key, value FROM user_memories WHERE key='excluded_material'"
+            ).fetchall():
+                conn.execute(
+                    "UPDATE user_memories SET exclude_terms_json=? WHERE user_id=? AND key=?",
+                    (json.dumps([row[2]], ensure_ascii=False), row[0], row[1]),
+                )
         return
 
     for table in tables:
         if columns[table]:
             names = ",".join(columns[table])
             conn.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM {table}_legacy")
+    conn.execute("UPDATE user_memories SET category='constraint' WHERE key='excluded_material'")
+    conn.execute(
+        """UPDATE user_memories SET category='context'
+           WHERE key IN ('current_project','typical_max_budget_cny','typical_max_budget_usd')"""
+    )
+    for row in conn.execute(
+        "SELECT user_id, key, value FROM user_memories WHERE key='excluded_material'"
+    ).fetchall():
+        conn.execute(
+            "UPDATE user_memories SET exclude_terms_json=? WHERE user_id=? AND key=?",
+            (json.dumps([row[2]], ensure_ascii=False), row[0], row[1]),
+        )
     # Preserve the AUTOINCREMENT high-water mark even after a previous purge.
     conn.execute("""UPDATE sqlite_sequence SET seq=max(seq, coalesce((
                     SELECT seq FROM sqlite_sequence WHERE name='user_memory_revisions_legacy'
@@ -418,8 +462,41 @@ def tokenize_zh(text: str) -> str:
         return text
 
 
+def _row_to_memory_fact(row: sqlite3.Row) -> MemoryFact:
+    data = dict(row)
+    raw_excl = data.pop("exclude_terms_json", "[]")
+    try:
+        excl = json.loads(raw_excl) if isinstance(raw_excl, str) else list(raw_excl or [])
+    except ValueError:
+        excl = []
+    if not isinstance(excl, list):
+        excl = []
+    data["exclude_terms"] = [str(x).strip() for x in excl if str(x).strip()]
+    data.setdefault("category", "preference")
+    return MemoryFact(**data)
+
+
+def get_purge_generation(conn, *, user_id: str = DEFAULT_USER_ID) -> int:
+    row = conn.execute(
+        "SELECT purge_generation FROM user_memory_meta WHERE user_id=?", (user_id,)
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def _bump_purge_generation(conn, *, user_id: str = DEFAULT_USER_ID) -> int:
+    row = conn.execute(
+        """INSERT INTO user_memory_meta(user_id, purge_generation) VALUES (?, 1)
+           ON CONFLICT(user_id) DO UPDATE SET
+               purge_generation = purge_generation + 1,
+               updated_at = CURRENT_TIMESTAMP
+           RETURNING purge_generation""",
+        (user_id,),
+    ).fetchone()
+    return int(row[0]) if row else 1
+
+
 def list_user_memories(conn, *, user_id: str = DEFAULT_USER_ID) -> list[MemoryFact]:
-    return [MemoryFact(**dict(r)) for r in conn.execute(
+    return [_row_to_memory_fact(r) for r in conn.execute(
         "SELECT * FROM user_memories WHERE user_id=? ORDER BY key", (user_id,)
     )]
 
@@ -432,19 +509,65 @@ def memory_history(conn, key=None, *, user_id: str = DEFAULT_USER_ID):
     )]
 
 
-def _revise(conn, key, value, source, *, source_quote=None, source_session_id=None,
-            source_turn_index=None, user_id: str = DEFAULT_USER_ID):
+def _default_memory_category(key: str) -> str:
+    if key == "excluded_material" or key.startswith("avoid_"):
+        return "constraint"
+    if key == "current_project":
+        return "context"
+    return "preference"
+
+
+def _revise(
+    conn,
+    key,
+    value,
+    source,
+    *,
+    category: str | None = None,
+    exclude_terms: list[str] | None = None,
+    source_quote=None,
+    source_session_id=None,
+    source_turn_index=None,
+    expected_purge_generation: int | None = None,
+    user_id: str = DEFAULT_USER_ID,
+):
     with conn:
         # Serialize the read/compare/append, including two simultaneous first writes.
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
+        if (
+            expected_purge_generation is not None
+            and get_purge_generation(conn, user_id=user_id) != expected_purge_generation
+        ):
+            return None
         current = conn.execute(
             "SELECT * FROM user_memories WHERE user_id=? AND key=?", (user_id, key)
         ).fetchone()
         if value is None and not current:
             return False
-        if current and current["value"] == value:
-            return MemoryFact(**dict(current))
+        resolved_cat = category or (current["category"] if current else _default_memory_category(key))
+        if resolved_cat not in ("constraint", "preference", "context"):
+            resolved_cat = "preference"
+        if exclude_terms is None:
+            if key == "excluded_material" and value is not None:
+                resolved_excl = [str(value).strip()]
+            elif current:
+                try:
+                    resolved_excl = json.loads(current["exclude_terms_json"] or "[]")
+                except ValueError:
+                    resolved_excl = []
+            else:
+                resolved_excl = []
+        else:
+            resolved_excl = list(dict.fromkeys(str(t).strip() for t in exclude_terms if str(t).strip()))
+        excl_json = json.dumps(resolved_excl, ensure_ascii=False)
+        if (
+            current
+            and current["value"] == value
+            and current["category"] == resolved_cat
+            and (current["exclude_terms_json"] or "[]") == excl_json
+        ):
+            return _row_to_memory_fact(current)
         prev = conn.execute(
             """SELECT id,version FROM user_memory_revisions WHERE user_id=? AND key=?
                ORDER BY version DESC LIMIT 1""", (user_id, key),
@@ -460,17 +583,24 @@ def _revise(conn, key, value, source, *, source_quote=None, source_session_id=No
             conn.execute("DELETE FROM user_memories WHERE user_id=? AND key=?", (user_id, key))
             return True
         row = conn.execute(
-            """INSERT INTO user_memories(user_id,key,value,source,revision_id) VALUES (?,?,?,?,?)
-               ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value, source=excluded.source,
-               revision_id=excluded.revision_id, updated_at=CURRENT_TIMESTAMP RETURNING *""",
-            (user_id, key, value, source, revision),
+            """INSERT INTO user_memories(user_id,key,value,category,exclude_terms_json,source,revision_id)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(user_id,key) DO UPDATE SET
+                   value=excluded.value,
+                   category=excluded.category,
+                   exclude_terms_json=excluded.exclude_terms_json,
+                   source=excluded.source,
+                   revision_id=excluded.revision_id,
+                   updated_at=CURRENT_TIMESTAMP
+               RETURNING *""",
+            (user_id, key, value, resolved_cat, excl_json, source, revision),
         ).fetchone()
-        return MemoryFact(**dict(row))
+        return _row_to_memory_fact(row)
 
 
 def upsert_user_memory(
     conn, key, value, source="explicit", *, user_id: str = DEFAULT_USER_ID, **origin
-) -> MemoryFact:
+) -> MemoryFact | None:
     return _revise(conn, key, value, source, user_id=user_id, **origin)
 
 
@@ -488,6 +618,8 @@ def delete_user_memory(conn, key, *, user_id: str = DEFAULT_USER_ID) -> bool:
         count += conn.execute(
             "DELETE FROM user_memory_revisions WHERE user_id=? AND key=?", (user_id, key)
         ).rowcount
+        if count > 0:
+            _bump_purge_generation(conn, user_id=user_id)
         return count > 0
 
 
@@ -495,6 +627,7 @@ def clear_user_memories(conn, *, user_id: str = DEFAULT_USER_ID) -> int:
     with conn:
         count = conn.execute("DELETE FROM user_memories WHERE user_id=?", (user_id,)).rowcount
         conn.execute("DELETE FROM user_memory_revisions WHERE user_id=?", (user_id,))
+        _bump_purge_generation(conn, user_id=user_id)
         return count
 
 

@@ -1,15 +1,36 @@
-"""Static tool contracts and their catalog operations."""
+"""Static tool contracts and StorefrontBackend-backed catalog/cart/memory operations.
 
-from decimal import ROUND_HALF_UP, Decimal
-from typing import Final, Literal
+M10 Chinese flagship toolset (`TOOL_SCHEMAS_ZH`):
+- Tears down rigid PreferenceLedger / update_preferences & Chinese quote-regex gates.
+- Uses open-category instant search filters (`search_catalog`) + standing constraint exclusions.
+- Adds native Cart operations (`get_cart`, `add_to_cart`, `remove_from_cart`) with Anthropic-style
+  PROVENANCE_GATE + real order history lookup (`get_my_orders`) for re-ordering.
+- Adds open 3-category memory (`manage_user_memory` + Tier-2 `recall_memories`) guarded by
+  deterministic PII/injection MemoryWriteFilter & third-party isolation.
+- Wraps all external catalog/order data through unified `CATALOG_FENCE`.
+- Keeps legacy EN `TOOL_SCHEMAS` (8 tools) intact for M0-M8 compatibility.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, Field
 
-from app.checkout import create_quote_snapshot, ensure_skus_for_product, list_active_coupons
-from app.constraints import canonical_term, normalize, validate_candidate, record_rejection
+from app.constraints import canonical_term, normalize, record_rejection, validate_candidate
 from app.db import (
-    DEFAULT_USER_ID, detect_catalog_locale, get_product, list_user_memories,
-    retract_user_memory, upsert_user_memory,
+    DEFAULT_USER_ID,
+    detect_catalog_locale,
+    list_user_memories,
+    retract_user_memory,
+    upsert_user_memory,
+)
+from app.fencing import CATALOG_FENCE
+from app.memory import (
+    MemoryWriteRejected,
+    match_memory_facts,
+    normalize_memory_key,
+    validate_open_memory,
 )
 from app.preferences import (
     TurnContext,
@@ -17,34 +38,42 @@ from app.preferences import (
     item_preferences,
     mark_cleared,
     search_conflict,
-    verify_relaxation_quote,
     weakened,
 )
-from app.memory import (
-    _UNTRUSTED_INJECTION_RE,
-    strip_invisible,
-    validate_and_normalize_memory,
-    verify_memory_quote,
-)
 from app.retrieval import search_products
-from app.schemas import BundleEstimate, BundleItem, PreferenceLedger, ProductRecord, SearchFilters, TraceStep
+from app.schemas import (
+    MemoryCategory,
+    PreferenceLedger,
+    ProductRecord,
+    SearchFilters,
+    TraceStep,
+)
 from app.skills import get_skill
+from app.storefront import LocalSQLiteStorefront
 
 MISSING = "商品详情未标注"
 
+READ_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "search_catalog",
+        "get_product_detail",
+        "get_cart",
+        "get_my_orders",
+        "recall_memories",
+    }
+)
 
-def sanitize_catalog_lines(lines: list[str], *, limit: int, max_chars: int) -> tuple[list[str], int]:
-    """Strip suspected prompt-injection instruction lines from untrusted catalog text."""
-    clean: list[str] = []
-    removed = 0
-    for line in lines:
-        line = strip_invisible(line)
-        if _UNTRUSTED_INJECTION_RE.search(line):
-            removed += 1
-            continue
-        if len(clean) < limit:
-            clean.append(line[:max_chars])
-    return clean, removed
+
+def sanitize_catalog_lines(
+    lines: list[str], *, limit: int, max_chars: int
+) -> tuple[list[str], int]:
+    """Delegate untrusted catalog line sanitization to the unified CATALOG_FENCE."""
+    return CATALOG_FENCE.sanitize_lines(lines, limit=limit, max_chars=max_chars)
+
+
+# ---------------------------------------------------------------------------
+# Legacy EN Tool Contracts (M0-M8 compatibility)
+# ---------------------------------------------------------------------------
 
 
 class _Delta(BaseModel, extra="forbid", allow_inf_nan=False):
@@ -97,49 +126,34 @@ _CONTRACTS = {
     "get_product_detail": (_Detail, "按目录 ASIN 查询规格和价格。"),
     "compare_products": (_Compare, "根据用户关注点比较 2 到 4 件不同商品。"),
     "list_skus_and_coupons": (_Detail, "查看商品规格、库存、价格和可用券，金额单位为美分。"),
-    "create_order_quote": (_Quote, "为单件商品生成待用户点击确认的限时报价，最多用一张券（仅限单品；多品类组合请用 estimate_bundle，切勿对组合中的单件调用此工具）。"),
+    "create_order_quote": (
+        _Quote,
+        "为单件商品生成待用户点击确认的限时报价，最多用一张券（仅限单品；多品类组合请用 estimate_bundle，切勿对组合中的单件调用此工具）。",
+    ),
     "load_skill": (_LoadSkill, "仅按技能索引加载本轮需要的操作步骤。"),
     "estimate_bundle": (_Bundle, "按不同商品各一件试算总价与满减（美分），缺价项不计入。"),
 }
 
 
-class _DeltaZh(BaseModel, extra="forbid", allow_inf_nan=False):
-    set_category: str | None = None
-    clear_category: bool = False
-    set_hard: dict[str, str] = {}
-    add_soft: list[str] = []
-    exclude_terms: list[str] = []
-    revoke_terms: list[str] = []
-    set_max_price_cny: float | None = None
-    set_min_price_cny: float | None = None
-    set_bundle_budget_cny: float | None = None
-    user_authorization_quote: str | None = None
-
-
-class _MemoryOpZh(BaseModel, extra="forbid"):
-    action: Literal["set", "retract"]
-    key: Literal[
-        "usual_size",
-        "usual_shoe_size",
-        "preferred_color",
-        "excluded_material",
-        "typical_max_budget_cny",
-        "preferred_brand",
-    ]
-    value: str | None = None
-    source_quote: str
+# ---------------------------------------------------------------------------
+# M10 Chinese Open-Category Tool Contracts (zero update_preferences, zero quote regex)
+# ---------------------------------------------------------------------------
 
 
 class _SearchZh(BaseModel, extra="forbid", allow_inf_nan=False):
     query: str = ""
+    min_price_cny: float | None = Field(default=None, ge=0)
+    max_price_cny: float | None = Field(default=None, ge=0)
     must_include: list[str] = Field(default_factory=list)
-    must_exclude: list[str] = Field(default_factory=list)
+    must_exclude: list[str] = Field(
+        default_factory=list,
+        description="必须排除的材质/成分简短核心词根（如 ['真皮'] 或 ['蔗糖','香精']，避免过长修饰词导致漏排）",
+    )
     category: str | None = None
     brand: str | None = None
     material: str | None = None
     color: str | None = None
-    min_price_cny: float | None = None
-    max_price_cny: float | None = None
+    bypass_long_term_exclusions: bool = False
     top_k: int = Field(default=5, ge=1, le=10)
 
 
@@ -149,23 +163,97 @@ class _BundleZh(BaseModel, extra="forbid", allow_inf_nan=False):
     coupon_code: str | None = None
 
 
+class _MemoryOpZh(BaseModel, extra="forbid"):
+    action: Literal["set", "retract"]
+    key: str = Field(
+        min_length=2,
+        max_length=64,
+        description="开放语义键（snake_case，如 shoe_sizing / avoid_leather / skin_type / current_project）",
+    )
+    value: str | None = Field(
+        default=None,
+        max_length=200,
+        description="脱离当前对话也能独立读懂的自然语言事实（action=set 时必填）",
+    )
+    category: MemoryCategory | None = Field(
+        default=None,
+        description=(
+            "constraint（仅跨品类材质/成分/过敏红线，严禁把鞋码/衣码/版型归为 constraint）"
+            " | preference（尺码/风格/品牌等软偏好）"
+            " | context（家庭背景/肤质/正在筹备的企划 current_project）"
+        ),
+    )
+    exclude_terms: list[str] = Field(
+        default_factory=list,
+        description=(
+            "仅当 category=constraint 且属于跨品类材质/成分排除红线时填简短词根"
+            "（如 ['真皮'] 或 ['蔗糖','香精']）；鞋码/衣码/版型切勿填此字段"
+        ),
+    )
+
+
+class _RecallMem(BaseModel, extra="forbid"):
+    query: str = Field(default="", max_length=120)
+
+
+class _EmptyArgs(BaseModel, extra="forbid"):
+    pass
+
+
+class _CartAdd(BaseModel, extra="forbid"):
+    parent_asin: str
+    quantity: int = Field(default=1, ge=1, le=10, strict=True)
+
+
+class _CartRemove(BaseModel, extra="forbid"):
+    parent_asin: str
+
+
+class _OrdersQuery(BaseModel, extra="forbid"):
+    limit: int = Field(default=5, ge=1, le=10)
+
+
 _CONTRACTS_ZH = {
-    "update_preferences": (
-        _DeltaZh,
-        "更新当前会话偏好（金额单位为人民币元 CNY）。若要放宽预算、切换品类或撤销排除/旧条件，必须提供 user_authorization_quote（逐字摘录本轮用户原话，严禁编造）。"
-        "多品类凑单请用 set_bundle_budget_cny 写总预算、并用 clear_category=true 清空单一品类。",
+    "search_catalog": (
+        _SearchZh,
+        "直接检索中文淘宝全品类商品库（BGE-M3 + 分词两级 RRF，金额单位为人民币元）。"
+        "预算、品类、材质均为可选参数，用户未提预算直接开搜；自购时默认自动合并长期 constraint 排除词，"
+        "零命中时自动返回单项放宽精确计数。",
     ),
+    "get_product_detail": (_Detail, "按商品 ID 查询中文详情、规格属性与人民币价格。"),
+    "compare_products": (_Compare, "调用无工具隔离对比子代理，按关注点横向比较 2 到 4 件商品。"),
+    "estimate_bundle": (
+        _BundleZh,
+        "按整数分精确试算多件商品组合小计、最优满减券与券后到手价（budget_cny 为元）。",
+    ),
+    "get_cart": (_EmptyArgs, "查看当前会话购物车/选购清单明细、小计、最优满减券及凑单差额。"),
+    "add_to_cart": (
+        _CartAdd,
+        "将本会话已核实（查过目录或历史订单出现过）的商品加入右侧购物车/选购清单；未查证 ID 会被来源门禁拦截。",
+    ),
+    "remove_from_cart": (_CartRemove, "从当前购物车/选购清单移除指定商品。"),
+    "get_my_orders": (
+        _OrdersQuery,
+        "查询当前用户的真实历史模拟订单及商品明细，便于回答已买记录或直接复购加购物车。",
+    ),
+    "list_skus_and_coupons": (
+        _Detail,
+        "查看商品规格、实时库存、价格和可用人民币满减券（金额单位为分，100分=¥1）。",
+    ),
+    "create_order_quote": (
+        _Quote,
+        "为单件商品生成 180 秒限时报价单，必须由用户点击确认才下单（多品组合请用 estimate_bundle / 购物车）。",
+    ),
+    "load_skill": (_LoadSkill, "按技能索引按需加载本轮需要的复杂任务步骤（如多品类凑单或深度研究）。"),
     "manage_user_memory": (
         _MemoryOpZh,
-        "写入或撤回用户跨会话长期记忆（仅限用户明确要求记住/以后/平时/忘掉长期偏好且非代购场景）。必须提供本轮用户原话的逐字子串 source_quote。",
+        "保存或撤回跨会话长期记忆（仅限自购态）。采用开放语义 key/value + 3 分类（constraint/preference/context）；"
+        "严禁保存单次临时预算、手机号/卡号/证件号或代购对象偏好。",
     ),
-    "search_catalog": (_SearchZh, "合并当前偏好检索中文淘宝商品库（BGE-M3+分词混合检索，金额单位为人民币元），零命中时返回单项放宽的实际数量。"),
-    "get_product_detail": (_Detail, "按商品 ID 查询中文详情、规格属性（property_kvs）和人民币价格。"),
-    "compare_products": (_Compare, "根据用户关注点比较 2 到 4 件不同商品。"),
-    "list_skus_and_coupons": (_Detail, "查看商品规格、库存、价格和可用人民币满减券，金额单位为分（100分=1元）。"),
-    "create_order_quote": (_Quote, "为单件商品生成待用户点击确认的限时报价，最多用一张券（仅限单品；多品类组合请用 estimate_bundle，切勿对组合中的单件调用此工具）。"),
-    "load_skill": (_LoadSkill, "仅按技能索引加载本轮需要的操作步骤。"),
-    "estimate_bundle": (_BundleZh, "按不同商品各一件试算人民币总价与满减（金额单位为分，budget_cny 为元）。"),
+    "recall_memories": (
+        _RecallMem,
+        "按关键词检索用户归档的 Tier-2 长期记忆（当历史偏好或背景未完全出现在本轮动态画像中时按需调用）。",
+    ),
 }
 
 
@@ -217,49 +305,20 @@ TOOL_SCHEMAS_ZH: Final = tuple(
 
 
 def _zh_display_keys(data: dict) -> dict:
-    """Rename internal *_usd keys to *_cny for Chinese tool/trace payloads."""
     renamed = {}
     for k, v in data.items():
-        nk = {"max_price_usd": "max_price_cny", "min_price_usd": "min_price_cny",
-              "bundle_budget_usd": "bundle_budget_cny"}.get(k, k)
-        if nk == "cleared_fields" and isinstance(v, list):
-            v = [{"max_price_usd": "max_price_cny", "min_price_usd": "min_price_cny"}.get(x, x) for x in v]
+        nk = {
+            "max_price_usd": "max_price_cny",
+            "min_price_usd": "min_price_cny",
+            "bundle_budget_usd": "bundle_budget_cny",
+        }.get(k, k)
         renamed[nk] = v
     return renamed
 
 
-def _normalize_zh_args(name: str, args: dict) -> tuple[dict, dict]:
-    """Map CNY tool arguments into internal fields and extract M9.5 authorization metadata."""
-    if not isinstance(args, dict):
-        return args, {}
-    out = dict(args)
-    meta: dict = {}
-    if name == "update_preferences":
-        if "user_authorization_quote" in out:
-            meta["auth_quote"] = out.pop("user_authorization_quote")
-        if "clear_category" in out:
-            meta["clear_category"] = bool(out.pop("clear_category"))
-        if "set_bundle_budget_cny" in out:
-            meta["bundle_budget"] = out.pop("set_bundle_budget_cny")
-        if "set_max_price_cny" in out:
-            out["set_max_price_usd"] = out.pop("set_max_price_cny")
-        if "set_min_price_cny" in out:
-            out["set_min_price_usd"] = out.pop("set_min_price_cny")
-        if isinstance(out.get("revoke_terms"), list):
-            out["revoke_terms"] = [
-                {"max_price_cny": "max_price_usd", "min_price_cny": "min_price_usd",
-                 "bundle_budget_cny": "bundle_budget_usd"}.get(str(t).strip(), t)
-                for t in out["revoke_terms"]
-            ]
-    elif name == "search_catalog":
-        if "max_price_cny" in out:
-            out["max_price_usd"] = out.pop("max_price_cny")
-        if "min_price_cny" in out:
-            out["min_price_usd"] = out.pop("min_price_cny")
-    elif name == "estimate_bundle":
-        if "budget_cny" in out:
-            out["budget_usd"] = out.pop("budget_cny")
-    return out, meta
+# ---------------------------------------------------------------------------
+# Legacy EN Ledger Helpers (kept strictly for EN locale tests)
+# ---------------------------------------------------------------------------
 
 
 def _update(ledger: PreferenceLedger, delta: _Delta) -> None:
@@ -286,7 +345,7 @@ def _update(ledger: PreferenceLedger, delta: _Delta) -> None:
 
 
 def _blocked(field, options: list[str] | None = None):
-    payload = {
+    payload: dict[str, Any] = {
         "error": f"变更 {field} 会放宽硬条件，请先征得用户同意",
         "code": "CONSENT_REQUIRED",
         "field": field,
@@ -296,126 +355,43 @@ def _blocked(field, options: list[str] | None = None):
     return payload, []
 
 
-def _clarification_options(
-    field: str, before: PreferenceLedger, after: PreferenceLedger, defaults: dict, *, locale: str
-) -> list[str]:
-    """Generate 2-3 clickable, self-authorizing Chinese clarification options."""
-    if locale != "zh":
-        return []
-    opts: list[str] = []
-    default_b = defaults.get("typical_max_budget_cny")
-    if field in ("max_price_usd", "bundle_budget_usd"):
-        if default_b is not None:
-            opts.append(f"预算恢复到 {float(default_b):g} 元")
-        after_b = getattr(after, field, None)
-        before_b = getattr(before, field, None)
-        if after_b is not None and (default_b is None or float(after_b) != float(default_b)):
-            opts.append(f"预算放宽到 {float(after_b):g} 元")
-        if before_b is not None:
-            opts.append(f"继续按 {float(before_b):g} 元以内")
-        opts.append("预算不限")
-    elif field == "category":
-        if after.category:
-            if default_b is not None and before.max_price_usd is not None and before.max_price_usd < float(default_b):
-                opts.append(f"改挑{after.category}，预算 {float(default_b):g} 元")
-            opts.append(f"改挑{after.category}")
-        if before.category:
-            opts.append(f"继续看{before.category}")
-    elif field in ("excluded_terms", "excluded_material"):
-        removed = list(set(before.excluded_terms) - set(after.excluded_terms))
-        term = removed[0] if removed else defaults.get("excluded_material", "")
-        if term:
-            opts.extend([f"本次取消排除{term}", f"忘掉长期避开{term}偏好", f"继续保留排除{term}"])
-    else:
-        label = {"material": "材质", "color": "颜色", "brand": "品牌", "min_rating": "评分"}.get(field, field)
-        opts.extend([f"去掉{label}限制", f"保留当前{label}要求"])
-    return [o for o in dict.fromkeys(opts) if 1 <= len(o) <= 24][:3]
+def _held(gate: str, message: str) -> tuple[dict[str, Any], list[ProductRecord]]:
+    return {"status": "blocked", "gate": gate, "error": message}, []
 
 
-def _apply_delta(ledger, request, turn, standalone, zh_meta: dict | None = None):
-    zh_meta = zh_meta or {}
+def _apply_delta_en(ledger: PreferenceLedger, request: _Delta, turn: TurnContext, standalone: bool):
     proposed = ledger.model_copy(deep=True)
     if ledger.bundle_parts:
-        # Per-item categories belong on searches, never on the entire outfit.
         request.set_category = None
         if request.set_max_price_usd == ledger.bundle_budget_usd:
-            request = _Delta.model_validate(request.model_dump(
-                exclude_unset=True, exclude={"set_max_price_usd"}))
-    if zh_meta.get("clear_category"):
-        proposed.category = None
-        proposed.bundle_parts = []
-    if (bb := zh_meta.get("bundle_budget")) is not None:
-        proposed.bundle_budget_usd = float(bb)
-        proposed.category = None
-        if request.set_max_price_usd == proposed.bundle_budget_usd:
-            request = _Delta.model_validate(request.model_dump(
-                exclude_unset=True, exclude={"set_max_price_usd"}))
-    # When switching to a brand-new single-item category in zh mode, clear stale bundle mode
-    # and drop stale item-scoped hard constraints (e.g. "纯棉" from a previous hat search).
-    old_cat = ledger.category
-    if turn.locale == "zh" and request.set_category and zh_meta.get("bundle_budget") is None:
-        proposed.bundle_budget_usd = None
-        proposed.bundle_parts = []
-    if (
-        turn.locale == "zh"
-        and request.set_category
-        and old_cat
-        and normalize(request.set_category) != normalize(old_cat)
-    ):
-        for stale_key in ("material", "color", "feature", "brand"):
-            if stale_key not in request.set_hard and (old_val := proposed.hard_constraints.pop(stale_key, None)):
-                if old_val not in proposed.revoked_history:
-                    proposed.revoked_history.append(old_val)
+            request = _Delta.model_validate(
+                request.model_dump(exclude_unset=True, exclude={"set_max_price_usd"})
+            )
     _update(proposed, request)
-    # In zh mode, clearing an exclusion or relaxing budget via quote overrides default.
-    auth_quote = zh_meta.get("auth_quote")
     before, defaults, _ = turn.resolve(ledger)
-    if turn.locale == "zh":
-        bkey = turn.budget_key
-        if bkey in defaults and proposed.max_price_usd is not None and proposed.max_price_usd > float(defaults[bkey]):
-            if verify_relaxation_quote(auth_quote, turn.user_message, conflict="max_price_usd", new_budget=proposed.max_price_usd):
-                mark_cleared(proposed, "max_price_usd", False)
-        if bkey in defaults and "set_max_price_usd" in request.model_fields_set and request.set_max_price_usd is None:
-            if verify_relaxation_quote(auth_quote, turn.user_message, conflict="max_price_usd", new_budget=None):
-                mark_cleared(proposed, "max_price_usd", True)
-        mat_default = defaults.get("excluded_material")
-        if mat_default and (
-            canonical_term(mat_default) in map(canonical_term, request.revoke_terms)
-            or canonical_term(mat_default) in map(canonical_term, request.set_hard.values())
-        ):
-            if verify_relaxation_quote(auth_quote, turn.user_message, conflict="excluded_material"):
-                mark_cleared(proposed, "excluded_material", True)
     after = turn.resolve(proposed)[0]
-    # Direct ledger edits have no model turn. Apply explicit revocations only to
-    # the comparison copy, so a rejected delta never leaves a partial edit.
     if standalone and request.revoke_terms:
         revoked = {canonical_term(t) for t in request.revoke_terms}
-        before.excluded_terms = [t for t in before.excluded_terms if canonical_term(t) not in revoked]
+        before.excluded_terms = [
+            t for t in before.excluded_terms if canonical_term(t) not in revoked
+        ]
         if before.category and normalize(before.category) in revoked:
             before.category = None
     if conflict := weakened(before, after):
-        new_b = getattr(after, conflict, None) if conflict in ("max_price_usd", "bundle_budget_usd") else None
-        if not (
-            turn.locale == "zh"
-            and verify_relaxation_quote(auth_quote, turn.user_message, conflict=conflict, new_budget=new_b)
-        ):
-            mem_ctx = turn.memories if turn.shopping_for == "self" else {}
-            opts = _clarification_options(conflict, before, after, mem_ctx, locale=turn.locale)
-            return _blocked(conflict, opts)
+        return _blocked(conflict)
     material = defaults.get("excluded_material")
-    if (material and canonical_term(material) in map(canonical_term, request.revoke_terms)
-            and canonical_term(material) not in map(canonical_term, request.exclude_terms)):
-        mat_ok = turn.locale == "zh" and verify_relaxation_quote(auth_quote, turn.user_message, conflict="excluded_material")
-        if not standalone and not mat_ok:
-            mem_ctx = turn.memories if turn.shopping_for == "self" else {}
-            opts = _clarification_options("excluded_material", before, after, mem_ctx, locale=turn.locale)
-            return _blocked("excluded_material", opts)
+    if (
+        material
+        and canonical_term(material) in map(canonical_term, request.revoke_terms)
+        and canonical_term(material) not in map(canonical_term, request.exclude_terms)
+    ):
+        if not standalone:
+            return _blocked("excluded_material")
         mark_cleared(proposed, "excluded_material", True)
     if set(map(canonical_term, after.hard_constraints.values())) & set(
         map(canonical_term, after.excluded_terms)
     ):
         return _blocked("excluded_terms")
-    # Echoing a default must not turn it into an independent session preference.
     bkey = turn.budget_key
     if bkey in defaults and defaults[bkey] == proposed.max_price_usd:
         proposed.max_price_usd = None
@@ -423,25 +399,148 @@ def _apply_delta(ledger, request, turn, standalone, zh_meta: dict | None = None)
         proposed.excluded_terms.remove(material)
     for key in PreferenceLedger.model_fields:
         setattr(ledger, key, getattr(proposed, key))
-    out = ledger.model_dump(exclude_none=True)
-    return (_zh_display_keys(out) if turn.locale == "zh" else out), []
+    return ledger.model_dump(exclude_none=True), []
 
 
-def _search(conn, ledger, request, rate, turn, event, retriever, reranker):
+# ---------------------------------------------------------------------------
+# Search Handlers (M10 ZH open-category vs EN legacy)
+# ---------------------------------------------------------------------------
+
+
+def _search_zh(
+    storefront: LocalSQLiteStorefront,
+    request: _SearchZh,
+    turn: TurnContext,
+    event: TraceStep,
+    *,
+    isolated: bool = False,
+) -> tuple[dict[str, Any], list[ProductRecord]]:
+    applied: dict[str, Any] = {}
+    overridden: list[str] = []
+    merged_exclude = list(dict.fromkeys(t.strip() for t in request.must_exclude if t.strip()))
+    if turn.shopping_for == "self":
+        for term in turn.constraint_exclusions():
+            explicitly_wanted = any(
+                canonical_term(v) == canonical_term(term)
+                for v in (request.material or "", *request.must_include)
+                if v
+            )
+            if request.bypass_long_term_exclusions or explicitly_wanted:
+                overridden.append(term)
+            else:
+                if term not in merged_exclude:
+                    merged_exclude.append(term)
+                applied[f"constraint:{term}"] = term
+
+    filters = SearchFilters(
+        query=request.query,
+        min_price_usd=request.min_price_cny,
+        max_price_usd=request.max_price_cny,
+        must_include=list(dict.fromkeys(request.must_include)),
+        must_exclude=merged_exclude,
+        category=request.category,
+        brand=request.brand,
+        material=request.material,
+        color=request.color,
+    )
+    eff_dump = _zh_display_keys(filters.model_dump(exclude_defaults=True))
+    event.effective_filters = eff_dump
+    turn.last_search_filters = eff_dump
+
+    cache_key = (filters.model_dump_json(), request.top_k)
+    if cache_key in turn.searches:
+        event.cache_hit = True
+        result, event.rejected = turn.searches[cache_key]
+    else:
+        if isinstance(storefront, LocalSQLiteStorefront):
+            result = storefront.search_products(
+                filters,
+                top_k=request.top_k,
+                rejected=event.rejected,
+                isolated=isolated,
+                search_fn=search_products,
+            )
+        else:
+            result = storefront.search_products(
+                filters, top_k=request.top_k, rejected=event.rejected
+            )
+        turn.searches[cache_key] = result, event.rejected
+
+    event.eligible_count = result.eligible_count
+    event.total_candidates = result.total_candidates
+    event.retrieval_mode = result.retrieval_mode
+    event.degraded_reason = result.degraded_reason
+    event.stage_ms = {} if event.cache_hit else result.stage_ms
+
+    products = [item.product for item in result.items]
+    payload: dict[str, Any] = result.model_dump(include={"total_candidates", "suggested_attribute"})
+    sanitized = 0
+    items = []
+    for p in products:
+        clean_title, t_hits = CATALOG_FENCE.sanitize_text(p.title, max_chars=160)
+        clean_store, s_hits = CATALOG_FENCE.sanitize_text(p.store, max_chars=80)
+        top_features, f_hits = CATALOG_FENCE.sanitize_lines(p.features, limit=4, max_chars=240)
+        brand_raw = str(p.details.get("品牌") or "")
+        clean_brand, b_hits = CATALOG_FENCE.sanitize_text(brand_raw, max_chars=60)
+        sanitized += t_hits + s_hits + f_hits + b_hits
+        items.append(
+            dict(
+                parent_asin=p.parent_asin,
+                title=clean_title,
+                price_cny=p.price_cny,
+                category=" > ".join(p.categories[-2:]) if p.categories else None,
+                brand=clean_brand or None,
+                store=clean_store,
+                specs=top_features,
+            )
+        )
+    payload.update(
+        items=items,
+        applied_memory_defaults=applied,
+        overridden_memory_keys=overridden,
+        shopping_for=turn.shopping_for,
+    )
+    if sanitized:
+        payload["sanitized_untrusted_lines"] = sanitized
+    if result.total_candidates == 0:
+        payload["relaxation_options"] = [
+            o.model_dump(exclude={"sample_asins"}) for o in result.relaxation_options
+        ]
+    return payload, products
+
+
+def _search_en(
+    storefront: LocalSQLiteStorefront,
+    ledger: PreferenceLedger,
+    request: _Search,
+    turn: TurnContext,
+    event: TraceStep,
+    *,
+    isolated: bool = False,
+) -> tuple[dict[str, Any], list[ProductRecord]]:
     effective, applied, overridden = turn.resolve(ledger)
     effective = item_preferences(effective, request)
     if conflict := search_conflict(effective, request):
         return _blocked(conflict)
     filters = filters_for(effective, request)
-    eff_dump = filters.model_dump(exclude_defaults=True)
-    event.effective_filters = _zh_display_keys(eff_dump) if turn.locale == "zh" else eff_dump
+    event.effective_filters = filters.model_dump(exclude_defaults=True)
     key = (filters.model_dump_json(), request.top_k)
     if key in turn.searches:
         event.cache_hit = True
         result, event.rejected = turn.searches[key]
     else:
-        result = search_products(conn, filters, top_k=request.top_k, usd_to_cny=rate,
-                                 rejected=event.rejected, retriever=retriever, reranker=reranker)
+        if isinstance(storefront, LocalSQLiteStorefront):
+            result = storefront.search_products(
+                filters,
+                top_k=request.top_k,
+                rejected=event.rejected,
+                isolated=isolated,
+                search_fn=search_products,
+            )
+        else:
+            result = storefront.search_products(
+                filters, top_k=request.top_k, rejected=event.rejected
+            )
         turn.searches[key] = result, event.rejected
     event.eligible_count = result.eligible_count
     event.total_candidates = result.total_candidates
@@ -453,35 +552,27 @@ def _search(conn, ledger, request, rate, turn, event, retriever, reranker):
     sanitized = 0
     items = []
     for p in products:
-        top_features, dropped = sanitize_catalog_lines(p.features, limit=4 if p.currency == "CNY" else 2, max_chars=240)
-        sanitized += dropped
-        if p.currency == "CNY":
-            items.append(
-                dict(
-                    parent_asin=p.parent_asin,
-                    title=p.title,
-                    price_cny=p.price_cny,
-                    category=" > ".join(p.categories[-2:]) if p.categories else None,
-                    brand=p.details.get("品牌") or None,
-                    store=p.store,
-                    specs=top_features,
-                )
+        clean_title, th = CATALOG_FENCE.sanitize_text(p.title, max_chars=180)
+        top_features, dropped = CATALOG_FENCE.sanitize_lines(p.features, limit=2, max_chars=240)
+        sanitized += th + dropped
+        items.append(
+            dict(
+                parent_asin=p.parent_asin,
+                title=clean_title,
+                price_usd=p.price_usd,
+                price_cny=p.price_cny,
+                rating=p.average_rating,
+                category=p.categories[-1] if p.categories else None,
+                store=p.store,
+                top_2_features=top_features,
             )
-        else:
-            items.append(
-                dict(
-                    parent_asin=p.parent_asin,
-                    title=p.title,
-                    price_usd=p.price_usd,
-                    price_cny=p.price_cny,
-                    rating=p.average_rating,
-                    category=p.categories[-1] if p.categories else None,
-                    store=p.store,
-                    top_2_features=top_features,
-                )
-            )
-    payload.update(items=items, applied_memory_defaults=applied,
-                   overridden_memory_keys=overridden, shopping_for=turn.shopping_for)
+        )
+    payload.update(
+        items=items,
+        applied_memory_defaults=applied,
+        overridden_memory_keys=overridden,
+        shopping_for=turn.shopping_for,
+    )
     if sanitized:
         payload["sanitized_untrusted_lines"] = sanitized
     if result.total_candidates == 0:
@@ -491,42 +582,9 @@ def _search(conn, ledger, request, rate, turn, event, retriever, reranker):
     return payload, products
 
 
-def _cents(usd: float) -> int:
-    return int((Decimal(str(usd)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
-
-
-def _estimate(conn, request: _Bundle, products: list[ProductRecord]) -> dict:
-    items, missing = [], []
-    for p in products:
-        price = p.catalog_price
-        if price is None:
-            missing.append(p.parent_asin)
-        else:
-            items.append(BundleItem(parent_asin=p.parent_asin, title=p.title,
-                                    price_usd=price, price_cents=_cents(price)))
-    subtotal = sum(i.price_cents for i in items)
-    coupons = list_active_coupons(conn)
-    eligible = [c for c in coupons if c.min_spend_cents <= subtotal]
-    if request.coupon_code is not None:
-        best = next((c for c in eligible if c.coupon_code == request.coupon_code), None)
-        if not best:
-            return {"error": "优惠券不可用或未达到最低消费金额"}
-    else:
-        best = max(eligible, key=lambda c: c.discount_cents, default=None)
-    discount = min(best.discount_cents, subtotal) if best else 0
-    final = subtotal - discount
-    # Active coupons are ordered by ascending threshold and then code.
-    higher = next((c for c in coupons if c.min_spend_cents > subtotal
-                   and c.discount_cents > discount), None)
-    budget = request.budget_usd
-    return BundleEstimate(
-        items=items, missing_price_asins=missing, subtotal_cents=subtotal,
-        best_coupon_code=best.coupon_code if best else None, discount_cents=discount,
-        final_price_cents=final, budget_usd=budget,
-        within_budget=final <= _cents(budget) if budget is not None else None,
-        next_coupon_code=higher.coupon_code if higher else None,
-        amount_to_next_coupon_cents=higher.min_spend_cents - subtotal if higher else None,
-    ).model_dump()
+# ---------------------------------------------------------------------------
+# Unified Tool Dispatcher
+# ---------------------------------------------------------------------------
 
 
 def execute_tool(
@@ -545,36 +603,168 @@ def execute_tool(
     event: TraceStep | None = None,
     retriever=None,
     reranker=None,
-) -> tuple[dict, list[ProductRecord]]:
-    # Identity is bound by the server, never taken from the model's arguments.
+    storefront: LocalSQLiteStorefront | None = None,
+    isolated_read: bool = False,
+) -> tuple[dict[str, Any], list[ProductRecord]]:
+    # Identity is bound strictly by server context, never accepted from LLM arguments.
     if turn is not None:
         user_id = turn.user_id
+    locale = turn.locale if turn is not None else (
+        storefront.locale if storefront is not None else detect_catalog_locale(conn)
+    )
+    sf = storefront or LocalSQLiteStorefront(
+        conn,
+        usd_to_cny=usd_to_cny,
+        category_skus=category_skus,
+        retriever=retriever,
+        reranker=reranker,
+        locale=locale,
+    )
+
+    # ----- M10 Open 3-Category Memory Tools -----
     if name == "manage_user_memory":
         req_mem = _MemoryOpZh.model_validate(args)
-        if turn is None:
-            return {"error": "Missing turn context for memory update", "code": "MEMORY_POLICY_BLOCKED"}, []
-        if turn.shopping_for == "third_party":
-            return {"error": "代购/送礼模式下严禁读写个人长期记忆", "code": "THIRD_PARTY_ISOLATION"}, []
-        if err := verify_memory_quote(req_mem.source_quote, turn.user_message, action=req_mem.action):
-            return {"error": err, "code": "MEMORY_POLICY_BLOCKED"}, []
-        origin = dict(source="explicit", source_quote=req_mem.source_quote,
-                      source_session_id=session_id, user_id=user_id)
+        if turn is not None and turn.shopping_for == "third_party":
+            return _held("third_party_isolation", "代购/送礼模式下严禁读写个人长期记忆")
         if req_mem.action == "retract":
-            changed = retract_user_memory(conn, req_mem.key, **origin)
-            turn.memories.pop(req_mem.key, None)
-            return {"ok": True, "action": "retract", "key": req_mem.key, "changed": bool(changed)}, []
+            norm_key = normalize_memory_key(req_mem.key)
+            changed = retract_user_memory(
+                conn,
+                norm_key,
+                source="explicit",
+                source_session_id=session_id,
+                user_id=user_id,
+            )
+            if turn is not None:
+                turn.memories.pop(norm_key, None)
+                turn.memory_facts = [m for m in turn.memory_facts if m.key != norm_key]
+            return {"ok": True, "action": "retract", "key": norm_key, "changed": bool(changed)}, []
         if req_mem.value is None or not str(req_mem.value).strip():
             return {"error": "action=set 时必须提供 value", "code": "INVALID_VALUE"}, []
-        key, val = validate_and_normalize_memory(req_mem.key, str(req_mem.value), locale="zh")
-        fact = upsert_user_memory(conn, key, val, **origin)
-        turn.memories[key] = val
-        return {"ok": True, "action": "set", "fact": fact.model_dump()}, []
+        try:
+            key, val, cat, excl = validate_open_memory(
+                req_mem.key,
+                str(req_mem.value),
+                category=req_mem.category,
+                exclude_terms=req_mem.exclude_terms,
+            )
+        except MemoryWriteRejected as exc:
+            return _held("memory_write_filter", str(exc))
+        except ValueError as exc:
+            return {"error": str(exc), "code": "INVALID_MEMORY"}, []
+        fact = upsert_user_memory(
+            conn,
+            key,
+            val,
+            source="explicit",
+            category=cat,
+            exclude_terms=excl,
+            source_session_id=session_id,
+            user_id=user_id,
+        )
+        if turn is not None and fact is not None:
+            turn.memories[key] = val
+            turn.memory_facts = [m for m in turn.memory_facts if m.key != key] + [fact]
+        return {"ok": True, "action": "set", "fact": fact.model_dump() if fact else None}, []
 
-    if name not in _CONTRACTS:
+    if name == "recall_memories":
+        req_rec = _RecallMem.model_validate(args)
+        if turn is not None and turn.shopping_for == "third_party":
+            return {"items": [], "note": "代购模式下已挂起个人长期记忆"}, []
+        with sf._read_conn(isolated=isolated_read) as rconn:
+            all_facts = list_user_memories(rconn, user_id=user_id)
+        hits = match_memory_facts(all_facts, req_rec.query)
+        return {
+            "items": [
+                {
+                    "key": m.key,
+                    "value": m.value,
+                    "category": m.category,
+                    "exclude_terms": m.exclude_terms,
+                }
+                for m in hits[:10]
+            ]
+        }, []
+
+    # ----- M10 Native Cart Tools (with Anthropic PROVENANCE_GATE) -----
+    if name == "get_cart":
+        _EmptyArgs.model_validate(args)
+        if not session_id:
+            return {"error": "Missing session_id"}, []
+        return sf.get_cart(session_id, user_id=user_id, isolated=isolated_read), []
+
+    if name == "add_to_cart":
+        req_add = _CartAdd.model_validate(args)
+        if not session_id:
+            return {"error": "Missing session_id"}, []
+        if turn is not None and req_add.parent_asin not in turn.seen_products:
+            return _held(
+                "provenance",
+                f"商品 {req_add.parent_asin} 未在本会话检索结果或历史订单中核实。"
+                "请先调用 search_catalog、get_product_detail 或 get_my_orders 核实该商品后再加入清单。",
+            )
+        product = sf.get_product(req_add.parent_asin)
+        if product is None:
+            return {"error": f"ASIN not found: {req_add.parent_asin}"}, []
+        try:
+            cart = sf.add_to_cart(
+                session_id, req_add.parent_asin, quantity=req_add.quantity, user_id=user_id
+            )
+        except ValueError as exc:
+            return _held("cart_cap", str(exc))
+        return {"ok": True, "added_asin": req_add.parent_asin, "cart": cart}, [product]
+
+    if name == "remove_from_cart":
+        req_rm = _CartRemove.model_validate(args)
+        if not session_id:
+            return {"error": "Missing session_id"}, []
+        cart = sf.remove_from_cart(session_id, req_rm.parent_asin, user_id=user_id)
+        return {"ok": True, "removed_asin": req_rm.parent_asin, "cart": cart}, []
+
+    # ----- M10 Real Order History & Re-Order Lookup -----
+    if name == "get_my_orders":
+        req_ord = _OrdersQuery.model_validate(args)
+        orders = sf.list_user_orders(user_id, limit=req_ord.limit, isolated=isolated_read)
+        found_products: list[ProductRecord] = []
+        serialized = []
+        for order in orders:
+            lines = []
+            for item in order.items:
+                p = sf.get_product(item.parent_asin, isolated=isolated_read)
+                title = p.title if p else item.parent_asin
+                clean_title, _ = CATALOG_FENCE.sanitize_text(title, max_chars=100)
+                if p:
+                    found_products.append(p)
+                if turn is not None and item.parent_asin:
+                    turn.seen_products.add(item.parent_asin)
+                lines.append(
+                    {
+                        "parent_asin": item.parent_asin,
+                        "title": clean_title,
+                        "sku_id": item.sku_id,
+                        "quantity": item.quantity,
+                        "unit_price_cny": round(item.unit_price_cents / 100, 2),
+                    }
+                )
+            serialized.append(
+                {
+                    "order_id": order.order_id,
+                    "created_at": order.created_at,
+                    "status": order.status,
+                    "coupon_code": order.coupon_code,
+                    "final_price_cny": round(order.final_price_cents / 100, 2),
+                    "items": lines,
+                }
+            )
+        return {"orders": serialized, "total": len(serialized)}, found_products
+
+    # ----- Shared / Locale-Specific Contracts -----
+    active_contracts = _CONTRACTS_ZH if locale == "zh" else _CONTRACTS
+    if name not in active_contracts:
         return {"error": f"Unknown tool: {name}"}, []
-    locale = turn.locale if turn is not None else detect_catalog_locale(conn)
-    norm_args, zh_meta = _normalize_zh_args(name, args) if locale == "zh" else (args, {})
-    request = _CONTRACTS[name][0].model_validate(norm_args)
+
+    request = active_contracts[name][0].model_validate(args)
+
     if isinstance(request, _LoadSkill):
         skill = get_skill(request.name)
         if skill is None:
@@ -583,74 +773,95 @@ def execute_tool(
             if skill.name in loaded_skills:
                 return {"name": skill.name, "already_loaded": True}, []
             loaded_skills.add(skill.name)
-        body = skill.body
-        if locale == "zh" and skill.name == "planning-goals":
-            body = (
-                "1. 把场景拆成 2–4 个不同品类（中文品类词）。多品类组合向 update_preferences 写入总预算（set_bundle_budget_cny）、通用排除词（exclude_terms）并设 clear_category=true；严禁把单一或拼接品类写进 set_category。可在单步内并行调用多个 search_catalog（建议 top_k=8 以覆盖不同价位方便凑单）分别检索各子品类并遵守排除项。\n"
-                "2. 选出 2–4 件真实有标价的商品，立即调用 estimate_bundle(parent_asins, budget_cny)，换款后重新试算。禁止心算总价或满减门槛，组合试算阶段无需调用 list_skus_and_coupons，更切勿调用单品 create_order_quote。\n"
-                "3. 逐件说明用途及真实人民币价格（¥）。按试算结果列出小计、最优可用满减券（满100减15 / 满300减40 / 满600减80）、券后价和是否超预算。\n"
-                "4. 引导用户在右侧「选购清单」选定规格和数量后点击「生成合并报价」，必须由用户本人确认下单，严禁代下单或声称已下单。"
-            )
-        return {"name": skill.name, "body": body}, []
+        return {"name": skill.name, "body": skill.render(locale)}, []
+
     standalone = turn is None and session_id is None
-    if isinstance(request, (_Delta, _Search)) and turn is None:
+    if turn is None and isinstance(request, (_Delta, _Search, _SearchZh)):
+        facts = list_user_memories(conn, user_id=user_id)
         turn = TurnContext(
-            memories={m.key: m.value for m in list_user_memories(conn, user_id=user_id)},
-            locale=locale, user_id=user_id,
+            memories={m.key: m.value for m in facts},
+            memory_facts=facts,
+            locale=locale,
+            user_id=user_id,
         )
+
     if isinstance(request, _Delta):
-        return _apply_delta(ledger, request, turn, standalone, zh_meta=zh_meta)
+        return _apply_delta_en(ledger, request, turn, standalone)
+
+    if isinstance(request, _SearchZh):
+        return _search_zh(
+            sf,
+            request,
+            turn,
+            event or TraceStep(step=0, kind="tool_call", name=name),
+            isolated=isolated_read,
+        )
+
     if isinstance(request, _Search):
-        return _search(conn, ledger, request, usd_to_cny, turn,
-                       event or TraceStep(step=0, kind="tool_call", name=name), retriever, reranker)
+        return _search_en(
+            sf,
+            ledger,
+            request,
+            turn,
+            event or TraceStep(step=0, kind="tool_call", name=name),
+            isolated=isolated_read,
+        )
+
     if name == "list_skus_and_coupons":
         try:
-            skus = ensure_skus_for_product(conn, request.parent_asin, category_aware=category_skus)
+            skus, coupons = sf.list_skus_and_coupons(request.parent_asin, isolated=isolated_read)
         except ValueError as exc:
             return {"error": str(exc)}, []
         return {
             "skus": [s.model_dump() for s in skus],
-            "coupons": [c.model_dump() for c in list_active_coupons(conn)],
+            "coupons": [c.model_dump() for c in coupons],
         }, []
+
     if isinstance(request, _Quote):
         if not session_id:
             return {"error": "Missing session_id"}, []
-        if locale == "zh" and ledger.bundle_budget_usd is not None:
-            return {
-                "error": "当前为多品类组合试算模式，create_order_quote 仅支持单件商品报价；请使用 estimate_bundle 试算整套总价与满减，并引导用户在右侧选购清单生成合并报价。",
-                "code": "USE_ESTIMATE_BUNDLE",
-            }, []
-        if turn is not None:
-            row = conn.execute("SELECT parent_asin FROM skus WHERE sku_id=?", (request.sku_id,)).fetchone()
+        if locale != "zh" and turn is not None:
+            row = conn.execute(
+                "SELECT parent_asin FROM skus WHERE sku_id=?", (request.sku_id,)
+            ).fetchone()
             if row:
-                product = get_product(conn, row[0], usd_to_cny)
+                product = sf.get_product(row[0])
                 verdict = validate_candidate(product, filters_for(turn.resolve(ledger)[0]))
                 if verdict.status != "PASS":
                     if event:
                         record_rejection(event.rejected, row[0], verdict)
                     return _blocked("quote")
-        quote = create_quote_snapshot(conn, session_id, user_id=user_id, **request.model_dump())
+        quote = sf.create_order_quote(
+            session_id,
+            user_id=user_id,
+            sku_id=request.sku_id,
+            quantity=request.quantity,
+            coupon_code=request.coupon_code,
+        )
         return quote.model_dump(), []
 
     ids = [request.parent_asin] if isinstance(request, _Detail) else request.parent_asins
     if isinstance(request, _Compare) and len(set(ids)) != len(ids):
         return {"error": "compare_products requires distinct ASINs"}, []
-    products = []
+    products: list[ProductRecord] = []
     for asin in dict.fromkeys(ids):
-        product = get_product(conn, asin, usd_to_cny)
+        product = sf.get_product(asin, isolated=isolated_read)
         if product is None:
             return {"error": f"ASIN not found: {asin}"}, []
         products.append(product)
-    if isinstance(request, _Bundle):
-        if ledger.bundle_budget_usd is not None:
-            if request.budget_usd is not None and request.budget_usd > ledger.bundle_budget_usd:
+
+    if isinstance(request, (_Bundle, _BundleZh)):
+        budget = request.budget_cny if isinstance(request, _BundleZh) else request.budget_usd
+        if locale != "zh" and ledger.bundle_budget_usd is not None:
+            if budget is not None and budget > ledger.bundle_budget_usd:
                 return _blocked("bundle_budget_usd")
-            if request.budget_usd is None:
-                request.budget_usd = ledger.bundle_budget_usd
-        estimate = _estimate(conn, request, products)
+            if budget is None:
+                budget = ledger.bundle_budget_usd
+        estimate = sf.estimate_bundle(products, budget=budget, coupon_code=request.coupon_code)
         return estimate, [] if "error" in estimate else products
+
     if isinstance(request, _Compare):
-        if turn is not None:
+        if locale != "zh" and turn is not None:
             filters = filters_for(turn.resolve(ledger)[0])
             for product in products:
                 verdict = validate_candidate(product, filters)
@@ -659,18 +870,26 @@ def execute_tool(
                         record_rejection(event.rejected, product.parent_asin, verdict)
                     return _blocked("compare")
         return compare(products, request.focus).model_dump(), products
+
+    # get_product_detail — sanitize EVERY external text field through CATALOG_FENCE.
     data = products[0].model_dump(exclude={"title_zh", "summary_zh"})
     if products[0].currency == "CNY":
         data.pop("price_usd", None)
         data.pop("average_rating", None)
         data.pop("rating_number", None)
     sanitized = 0
+    title_cap = 240 if products[0].currency == "CNY" else 12000
+    data["title"], th = CATALOG_FENCE.sanitize_text(str(data.get("title", "")), max_chars=title_cap)
+    data["store"], sh = CATALOG_FENCE.sanitize_text(str(data.get("store", "")), max_chars=80)
+    sanitized += th + sh
     for key in ("features", "description"):
-        data[key], dropped = sanitize_catalog_lines(data[key], limit=5, max_chars=400)
+        data[key], dropped = CATALOG_FENCE.sanitize_lines(data[key], limit=5, max_chars=400)
         sanitized += dropped
     if data["details"]:
+        clean_det, dh = CATALOG_FENCE.sanitize_value(data["details"], max_str=240)
+        sanitized += dh
         data["details"] = {
-            k: MISSING if v in ("", None, [], {}) else v for k, v in data["details"].items()
+            k: MISSING if v in ("", None, [], {}) else v for k, v in clean_det.items()
         }
     out = {k: MISSING if v in (None, "", [], {}) else v for k, v in data.items()}
     if sanitized:
